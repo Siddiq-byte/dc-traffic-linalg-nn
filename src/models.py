@@ -194,6 +194,10 @@ def evaluate_predictions(
         "recall": None,
         "f1": None,
         "macro_f1_3class": None,
+        "tp": None,
+        "fp": None,
+        "fn": None,
+        "tn": None,
     }
 
     if congestion_threshold is not None:
@@ -204,6 +208,7 @@ def evaluate_predictions(
         tp = float(np.sum(true_pos & pred_pos))
         fp = float(np.sum((~true_pos) & pred_pos))
         fn = float(np.sum(true_pos & (~pred_pos)))
+        tn = float(np.sum((~true_pos) & (~pred_pos)))
 
         prec = tp / (tp + fp) if (tp + fp) > 0 else (1.0 if (tp + fn) == 0 else 0.0)
         rec = tp / (tp + fn) if (tp + fn) > 0 else 1.0
@@ -212,6 +217,10 @@ def evaluate_predictions(
         out["precision"] = float(prec)
         out["recall"] = float(rec)
         out["f1"] = float(f1)
+        out["tp"] = int(tp)
+        out["fp"] = int(fp)
+        out["fn"] = int(fn)
+        out["tn"] = int(tn)
 
         # 3-class Low (0) / Medium (1) / High (2) Macro-F1
         m_true = med_threshold if med_threshold is not None else 0.70 * congestion_threshold
@@ -355,34 +364,35 @@ if __name__ == "__main__":
         axis=0,
     ).astype(np.float32)
 
-    scale = max(float(np.max(edge_series)), 1.0)
+    split = int(0.8 * len(edge_series))
+    scale = max(float(np.max(edge_series[:split])), 1.0)
     X, y = make_window_dataset(edge_series / scale, lookback=12)
-    split = int(0.8 * len(X))
+    split_w = max(1, split - 12)
     cong_thresh = 75.0  # 75% of 100 Gbps link
 
     mlp_res = train_model(
         TrafficMLP(12, edge_series.shape[1]),
-        X[:split],
-        y[:split],
+        X[:split_w],
+        y[:split_w],
         epochs=20,
         high_norm_thresh=cong_thresh / scale,
     )
     gru_res = train_model(
         TrafficGRU(edge_series.shape[1]),
-        X[:split],
-        y[:split],
+        X[:split_w],
+        y[:split_w],
         epochs=20,
         high_norm_thresh=cong_thresh / scale,
     )
 
     with torch.no_grad():
-        mlp_tr = mlp_res["model"](torch.from_numpy(X[:split])).numpy() * scale
-        gru_tr = gru_res["model"](torch.from_numpy(X[:split])).numpy() * scale
-        mlp_te = mlp_res["model"](torch.from_numpy(X[split:])).numpy() * scale
-        gru_te = gru_res["model"](torch.from_numpy(X[split:])).numpy() * scale
+        mlp_tr = mlp_res["model"](torch.from_numpy(X[:split_w])).numpy() * scale
+        gru_tr = gru_res["model"](torch.from_numpy(X[:split_w])).numpy() * scale
+        mlp_te = mlp_res["model"](torch.from_numpy(X[split_w:])).numpy() * scale
+        gru_te = gru_res["model"](torch.from_numpy(X[split_w:])).numpy() * scale
 
-    y_tr_gbps = y[:split] * scale
-    y_te_gbps = y[split:] * scale
+    y_tr_gbps = y[:split_w] * scale
+    y_te_gbps = y[split_w:] * scale
 
     tau_mlp = calibrate_congestion_threshold(y_tr_gbps, mlp_tr, cong_thresh)
     tau_gru = calibrate_congestion_threshold(y_tr_gbps, gru_tr, cong_thresh)

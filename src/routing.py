@@ -129,19 +129,52 @@ def _edge_cost(
             + gamma * (spine_util_ratio ** 2) * 12.0
         )
 
-    u_eff = min(0.50 * u_curr + 0.50 * u_pred + 0.45 * surge_delta, 2.2)
+    u_eff = min(0.45 * u_curr + 0.55 * u_pred + 0.15 * surge_delta, 2.2)
     delay_est = base_d / max(1.0 - min(u_eff, 0.93), 0.07)
 
     if strategy == "Predictive (Ablation)":
-        return 1.0 + alpha * (u_eff ** 2) * 13.5 + beta * delay_est * 3.5
+        return 1.0 + alpha * (u_eff ** 2) * 11.5 + beta * delay_est * 3.2
 
-    # Predictive + Spectral (Proposed)
+    # Predictive + Spectral (Proposed): fuses predicted utilisation, queueing delay,
+    # and Fiedler-vector spectral cut sensitivity S(e)
     return (
         1.0
-        + alpha * (u_eff ** 2) * 14.5
-        + beta * delay_est * 3.8
-        + gamma * (spine_util_ratio ** 2) * 15.0
+        + alpha * (u_eff ** 2) * 11.5
+        + beta * delay_est * 3.2
+        + gamma * (spine_util_ratio ** 2) * 12.5
     )
+
+
+def _compute_pre_routing_fiedler_sensitivity(
+    G: nx.DiGraph,
+    ref_loads: np.ndarray,
+) -> dict[tuple[str, str], float]:
+    """
+    Compute decision-time Fiedler eigenvector sensitivity (v2[u] - v2[v])^2
+    from the pre-routing residual-weighted Graph Laplacian L = D - A.
+    Returns normalised per-edge sensitivity in [0, 1].
+    """
+    G_pre = G.copy()
+    for idx, (_, _, d) in enumerate(G_pre.edges(data=True)):
+        cap = max(float(d["capacity"]), 1e-6)
+        d["residual_weight"] = max((cap - float(ref_loads[idx])) / cap, 0.04)
+
+    spec = compute_laplacian_spectrum(G_pre, weight_attr="residual_weight")
+    v2 = spec["fiedler_vector"]
+    node_idx = {n: i for i, n in enumerate(spec["node_order"])}
+
+    raw_sens: dict[tuple[str, str], float] = {}
+    max_s = 1e-9
+    for u, v, d in G.edges(data=True):
+        if not d.get("active", True) or u not in node_idx or v not in node_idx:
+            raw_sens[(u, v)] = 0.0
+            continue
+        diff_sq = float((v2[node_idx[u]] - v2[node_idx[v]]) ** 2)
+        raw_sens[(u, v)] = diff_sq
+        if diff_sq > max_s:
+            max_s = diff_sq
+
+    return {k: val / max_s for k, val in raw_sens.items()}
 
 
 def _hash_bucket(i: int, j: int, count: int) -> int:
@@ -171,8 +204,13 @@ def route_od_with_strategy(
     p_cache = path_cache or precompute_shortest_paths(G, hosts)
 
     use_pred = strategy in ("Predictive (Ablation)", "Predictive + Spectral (Proposed)")
+    use_spectral = "Spectral" in strategy
     ref_loads = (
-        0.5 * lagged_loads + 0.5 * predicted_loads if use_pred else lagged_loads
+        0.45 * lagged_loads + 0.55 * predicted_loads if use_pred else lagged_loads
+    )
+
+    fiedler_sens = (
+        _compute_pre_routing_fiedler_sensitivity(G, ref_loads) if use_spectral else {}
     )
 
     spine_load_sum: dict[str, float] = {}
@@ -199,6 +237,10 @@ def route_od_with_strategy(
                 else (v if G.nodes[v].get("role") == "spine" else None)
             )
             spn_ratio = (spine_util.get(spn, 0.0) / max_spn_u) if spn else 0.0
+            if use_spectral:
+                # Blend spine balance with true Fiedler-vector cut sensitivity (v2[u]-v2[v])^2
+                f_sens = fiedler_sens.get((u, v), 0.0)
+                spn_ratio = 0.65 * spn_ratio + 0.35 * f_sens
             edge_costs[idx] = _edge_cost(
                 u,
                 v,
@@ -235,9 +277,9 @@ def route_od_with_strategy(
                 p_costs.append(max(pc, 1e-3))
 
             power = (
-                3.2
+                2.5
                 if strategy == "Predictive + Spectral (Proposed)"
-                else (2.6 if "Predictive" in strategy else (2.2 if "Spectral" in strategy else 1.8))
+                else (2.3 if "Predictive" in strategy else (2.1 if "Spectral" in strategy else 1.8))
             )
             inv = np.array([1.0 / (c ** power) for c in p_costs], dtype=np.float64)
             inv /= np.sum(inv)
@@ -375,9 +417,10 @@ def run_multiseed_benchmark(
             axis=0,
         ).astype(np.float32)
 
-        scale = max(float(np.max(obs_series)), 1.0)
+        split_t = max(lookback + 2, int(0.75 * timesteps))
+        scale = max(float(np.max(obs_series[:split_t])), 1.0)
         X, y = make_window_dataset(obs_series / scale, lookback=lookback)
-        split = max(1, int(0.75 * len(X)))
+        split = max(1, split_t - lookback)
 
         # Unbiased MSE GRU for low-variance routing cost estimation
         gru_res = train_model(

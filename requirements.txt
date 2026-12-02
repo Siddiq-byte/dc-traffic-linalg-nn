@@ -1,0 +1,7 @@
+streamlit==1.55.0
+torch==2.15.0
+numpy==2.4.3
+networkx==3.7
+plotly==6.7.0
+pandas==2.3.3
+pyarrow==23.0.1

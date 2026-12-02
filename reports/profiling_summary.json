@@ -1,0 +1,48 @@
+{
+  "network_files": 168,
+  "total_rows": 5390218,
+  "unique_servers": 32279,
+  "continuous_168h_servers": 31352,
+  "incomplete_servers": 927,
+  "unique_clusters": 15,
+  "unique_asw": 1630,
+  "cluster_join_matched_rows": 5388278,
+  "cluster_join_rate_pct": 99.96,
+  "asw_non_null_rows": 5384415,
+  "asw_rate_pct": 99.89,
+  "rx_stats": {
+    "count": 5390218.0,
+    "mean": 0.129116,
+    "std": 0.60434,
+    "min": 3e-06,
+    "50%": 0.03827,
+    "95%": 0.559196,
+    "99%": 1.82878,
+    "max": 922.686311
+  },
+  "tx_stats": {
+    "count": 5390218.0,
+    "mean": 0.072079,
+    "std": 0.45557,
+    "min": 7e-06,
+    "50%": 0.025871,
+    "95%": 0.226604,
+    "99%": 0.906753,
+    "max": 674.11835
+  },
+  "rx_p99_gibps": 1.8288,
+  "tx_p99_gibps": 0.9068,
+  "pearson_rx_tx": 0.4791,
+  "spearman_rx_tx": 0.6959,
+  "null_counts": {
+    "server_id": 0,
+    "rx_gibps_avg": 0,
+    "tx_gibps_avg": 0,
+    "cluster_id": 1940,
+    "asw_id": 5803,
+    "gpu_count": 1940,
+    "cpu_capacity_cores": 1940
+  },
+  "duplicate_server_day_hour": 0,
+  "server_join_duplicates_total": 0
+}

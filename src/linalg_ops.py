@@ -7,8 +7,8 @@ def compute_laplacian_spectrum(
     G: nx.DiGraph, weight_attr: str = "residual_weight"
 ) -> dict:
     """
-    Compute undirected/symmetrized Graph Laplacian L = D - A, eigenvalues,
-    and Fiedler value lambda_2(L) (algebraic connectivity).
+    Compute undirected/symmetrized Adjacency A, Degree D, Graph Laplacian L = D - A,
+    eigenvalues, Fiedler value lambda_2(L), and unit Fiedler eigenvector v_2.
     """
     UG = nx.Graph()
     for n, d in G.nodes(data=True):
@@ -24,20 +24,35 @@ def compute_laplacian_spectrum(
         else:
             UG.add_edge(u, v, weight=w)
 
-    if UG.number_of_nodes() < 2 or not nx.is_connected(UG):
+    nodes = list(UG.nodes())
+    n_nodes = len(nodes)
+    if n_nodes < 2 or not nx.is_connected(UG):
+        A = nx.to_numpy_array(UG, nodelist=nodes, weight="weight", dtype=np.float64) if n_nodes > 0 else np.zeros((0, 0))
+        D = np.diag(np.sum(A, axis=1)) if n_nodes > 0 else np.zeros((0, 0))
         return {
             "fiedler_value": 0.0,
-            "eigenvalues": np.array([0.0]),
-            "laplacian": np.zeros((UG.number_of_nodes(), UG.number_of_nodes())),
+            "fiedler_vector": np.zeros(n_nodes, dtype=np.float64),
+            "node_order": nodes,
+            "eigenvalues": np.zeros(n_nodes, dtype=np.float64),
+            "laplacian": D - A,
+            "adjacency": A,
+            "degree": D,
         }
 
-    L = nx.laplacian_matrix(UG, weight="weight").toarray().astype(np.float64)
-    eigvals = np.linalg.eigvalsh(L)
+    A = nx.to_numpy_array(UG, nodelist=nodes, weight="weight", dtype=np.float64)
+    D = np.diag(np.sum(A, axis=1))
+    L = D - A
+    eigvals, eigvecs = np.linalg.eigh(L)
     fiedler = float(max(0.0, eigvals[1])) if len(eigvals) > 1 else 0.0
+    fiedler_vec = eigvecs[:, 1] if eigvecs.shape[1] > 1 else np.zeros(n_nodes, dtype=np.float64)
     return {
         "fiedler_value": fiedler,
+        "fiedler_vector": fiedler_vec,
+        "node_order": nodes,
         "eigenvalues": eigvals,
         "laplacian": L,
+        "adjacency": A,
+        "degree": D,
     }
 
 
@@ -84,6 +99,8 @@ def analyze_traffic_svd(
         "recon_rmse": recon_rmse,
         "elapsed_ms": elapsed_ms,
         "rank": k,
+        "approx_matrix": approx_mat,
+        "Vt_k": Vt[:k, :],
     }
 
 

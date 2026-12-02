@@ -194,6 +194,24 @@ def build_simulation_html(payload: dict) -> str:
     border-radius: 7px;
     pointer-events: none;
   }
+  .canvas-legend {
+    position: absolute;
+    bottom: 8px;
+    right: 16px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 10px;
+    font-weight: 700;
+    color: #cbd5e1;
+    background: rgba(8, 15, 34, 0.84);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    padding: 4px 10px;
+    border-radius: 7px;
+    pointer-events: none;
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 4px; }
+  .leg-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
   .tooltip {
     position: absolute;
@@ -484,6 +502,13 @@ def build_simulation_html(payload: dict) -> str:
   <div class="canvas-wrap" id="canvasWrap">
     <div class="status-banner status-ok" id="statusBanner">INITIALIZING LIVE SDN CONTROLLER...</div>
     <div class="interact-hint">Interactive 100GbE Fabric: Click any Leaf↔Spine optical fiber to cut / restore link live</div>
+    <div class="canvas-legend">
+      <span class="leg-item"><span class="leg-dot" style="background:#38bdf8;"></span>Nominal (&lt;58%)</span>
+      <span class="leg-item"><span class="leg-dot" style="background:#fbbf24;"></span>Medium (58–85%)</span>
+      <span class="leg-item"><span class="leg-dot" style="background:#ff5a5f;"></span>Critical (&gt;85%)</span>
+      <span class="leg-item"><span style="color:#34d399;">★</span>Primary Spine</span>
+      <span class="leg-item"><span style="color:#ff5a5f;">✕</span>Faulted (28G)</span>
+    </div>
     <div class="tooltip" id="tooltip"></div>
     <canvas id="simCanvas"></canvas>
   </div>
@@ -872,9 +897,10 @@ const lerp = (v0, v1, a) => v0 + (v1 - v0) * a;
 
 function getBaseFrame(stratName, fFloat) {
   const arr = SIM.timelines[stratName];
-  const i0 = Math.floor(fFloat);
+  const safeF = Math.max(0, Math.min(arr.length - 1, Number.isFinite(fFloat) ? fFloat : 0));
+  const i0 = Math.floor(safeF);
   const i1 = Math.min(arr.length - 1, i0 + 1);
-  const a = fFloat - i0;
+  const a = safeF - i0;
   const f0 = arr[i0], f1 = arr[i1];
 
   const cableUtil = {};
@@ -1080,10 +1106,11 @@ function getSvdData(fFloat) {
   };
 }
 
+const MIN_LOOP_T = Math.min(14, Math.max(0, MAX_T - 2));
 const SCOPE_LEN = 96;
 const scopeBuf = [];
 for (let i = 0; i < SCOPE_LEN; i++) {
-  const tSeed = Math.max(14, frameFloat - (SCOPE_LEN - i) * 0.45);
+  const tSeed = Math.max(0, Math.min(MAX_T, frameFloat - (SCOPE_LEN - i) * 0.45));
   const sfd = computeLiveState(activeStrat, tSeed);
   scopeBuf.push({ offered: sfd.offered_peak, pred: sfd.pred_peak, active: sfd.active_peak });
 }
@@ -1461,12 +1488,19 @@ function drawOscilloscope(fd) {
 
   scopeCtx.font = "700 9.5px Inter, sans-serif";
   scopeCtx.textAlign = "left";
+  const fcShort = SIM.forecaster.replace(" (.keras)", "");
+  const leg1 = `● Demand: ${fd.offered_peak.toFixed(0)}G`;
+  const leg2 = `┅ ${fcShort}: ${fd.pred_peak.toFixed(0)}G`;
+  const leg3 = `● Routed: ${fd.active_peak.toFixed(0)}G`;
+  let lx = padL + 4;
   scopeCtx.fillStyle = "#38bdf8";
-  scopeCtx.fillText(`● Demand: ${fd.offered_peak.toFixed(0)}G`, padL + 4, 11);
+  scopeCtx.fillText(leg1, lx, 11);
+  lx += scopeCtx.measureText(leg1).width + 10;
   scopeCtx.fillStyle = "#fbbf24";
-  scopeCtx.fillText(`┅ ${SIM.forecaster}: ${fd.pred_peak.toFixed(0)}G`, padL + 104, 11);
+  scopeCtx.fillText(leg2, lx, 11);
+  lx += scopeCtx.measureText(leg2).width + 10;
   scopeCtx.fillStyle = "#34d399";
-  scopeCtx.fillText(`● Routed: ${fd.active_peak.toFixed(0)} Gbps`, padL + 196, 11);
+  scopeCtx.fillText(leg3, lx, 11);
 
   elScopeErr.textContent = `|y - ŷ| = ${Math.abs(fd.offered_peak - fd.pred_peak).toFixed(1)} Gbps`;
 }
@@ -1533,7 +1567,7 @@ function animate(now) {
   }
 
   frameFloat += dt * 3.5;
-  if (frameFloat > MAX_T) frameFloat = 14;
+  if (frameFloat > MAX_T) frameFloat = MIN_LOOP_T;
   stormIncast = Math.max(0.0, stormIncast - dt * 0.11);
   stormHotspot = Math.max(0.0, stormHotspot - dt * 0.09);
 
@@ -1581,25 +1615,60 @@ function animate(now) {
   hoveredCableIdx = bestHoverIdx;
   canvas.style.cursor = hoveredCableIdx >= 0 ? "pointer" : "default";
 
+  const primarySpine = fd.spn0_cost <= fd.spn1_cost ? "SPN-0" : "SPN-1";
+
   CABLES.forEach((c, idx) => {
     const { p0, p1, p2, p3 } = cableCurves[idx];
     const u = fd.cable_util[c.key] || 0.15;
     const isCut = cutCables.has(c.key);
     const isHovered = idx === hoveredCableIdx;
+    const isPrimary = (c.tier === "leaf-spine" || c.tier === "trunk") && (c.to === primarySpine || c.from === primarySpine) && !isCut;
     const col = isCut ? "#ff3b5c" : utilColor(u);
+
+    if (isPrimary && !isHovered) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
+      ctx.strokeStyle = "rgba(52, 211, 153, 0.24)";
+      ctx.lineWidth = 7.5 + Math.min(u, 1.2) * 2.0;
+      ctx.stroke();
+      ctx.restore();
+    }
 
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(p0.x, p0.y);
     ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
     ctx.strokeStyle = isHovered ? "#ffffff" : col;
-    ctx.globalAlpha = isHovered ? 1.0 : (isCut ? 0.95 : (u >= 0.85 ? 0.92 : (u >= 0.55 ? 0.72 : 0.46)));
+    ctx.globalAlpha = isHovered ? 1.0 : (isCut ? 0.95 : (u >= 0.85 ? 0.92 : (u >= 0.55 ? 0.72 : 0.52)));
     ctx.lineWidth = (isHovered ? 4.2 : (c.tier === "trunk" ? 3.2 : 1.7)) + Math.min(u, 1.3) * 2.5;
     if (isCut) ctx.setLineDash([7, 6]);
+    else if (c.tier === "leaf-spine" && !isPrimary && !activeStrat.includes("Shortest")) ctx.setLineDash([8, 4]);
     ctx.shadowColor = col;
     ctx.shadowBlur = isCut || u >= 0.8 ? 14 : 5;
     ctx.stroke();
     ctx.restore();
+
+    if (c.tier === "leaf-spine" && !isCut) {
+      const mid = cubicBezier(p0, p1, p2, p3, 0.52);
+      const uPct = Math.round(u * 100);
+      ctx.save();
+      ctx.font = "700 8.5px Consolas, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const lbl = `${uPct}%`;
+      const tw = ctx.measureText(lbl).width + 8;
+      ctx.fillStyle = "rgba(5, 10, 24, 0.86)";
+      roundRect(ctx, mid.x - tw / 2, mid.y - 7, tw, 14, 4);
+      ctx.fill();
+      ctx.strokeStyle = isPrimary ? "rgba(52, 211, 153, 0.6)" : "rgba(56, 189, 248, 0.3)";
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+      ctx.fillStyle = col;
+      ctx.fillText(lbl, mid.x, mid.y + 0.5);
+      ctx.restore();
+    }
 
     if (isCut) {
       const mid = cubicBezier(p0, p1, p2, p3, 0.5);
