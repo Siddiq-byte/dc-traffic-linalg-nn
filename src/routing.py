@@ -28,43 +28,55 @@ def compute_link_qos(
     capacities: np.ndarray,
     base_delays: np.ndarray,
     active_mask: np.ndarray | None = None,
+    prev_queues: np.ndarray | None = None,
+    buffer_cap_gbps: float = 25.0,
 ) -> dict:
     """
-    Compute data-center QoS metrics (inputs in Gbps, delays in ms):
-    - Peak & mean utilization (%)
-    - p95 queueing delay (ms)
-    - Packet drop rate (%)
-    - Flow Completion Time (FCT, ms) including retransmission penalty
-    - Effective delivered throughput (Gbps)
+    Compute stateful data-center QoS metrics (inputs in Gbps, delays in ms):
+    - Stateful switch queue backlog Q_e(t) = clip(Q_e(t-1) + (load - cap), 0, buffer_cap)
+    - Packet drops when load + prev_queue > cap + buffer_cap
+    - p95 queueing delay (ms), FCT (ms), effective delivered throughput (Gbps)
     """
     n = len(loads)
     utils = np.zeros(n, dtype=np.float64)
     delays = np.zeros(n, dtype=np.float64)
     dropped = np.zeros(n, dtype=np.float64)
     delivered = np.zeros(n, dtype=np.float64)
+    next_queues = np.zeros(n, dtype=np.float64)
+    q_prev = prev_queues if prev_queues is not None else np.zeros(n, dtype=np.float64)
 
     for i in range(n):
         if active_mask is not None and not bool(active_mask[i]):
             utils[i] = 100.0
             delays[i] = 12.0
-            dropped[i] = float(loads[i])
+            dropped[i] = float(loads[i]) + float(q_prev[i])
             delivered[i] = 0.0
+            next_queues[i] = 0.0
             continue
 
         cap = max(float(capacities[i]), 1e-6)
         ld = max(float(loads[i]), 0.0)
-        u = ld / cap
+        total_demand = ld + float(q_prev[i])
+        u = total_demand / cap
         utils[i] = u * 100.0
 
-        if ld > cap:
-            dropped[i] = ld - cap
+        if total_demand > cap:
+            excess = total_demand - cap
+            if excess > buffer_cap_gbps:
+                dropped[i] = excess - buffer_cap_gbps
+                next_queues[i] = buffer_cap_gbps
+            else:
+                dropped[i] = 0.0
+                next_queues[i] = excess
             delivered[i] = cap
         else:
             dropped[i] = 0.0
-            delivered[i] = ld
+            next_queues[i] = 0.0
+            delivered[i] = total_demand
 
         eff_u = min(u, 0.965)
-        delays[i] = float(base_delays[i]) / (1.0 - eff_u)
+        q_delay_ms = (next_queues[i] / cap) * 1.45
+        delays[i] = float(base_delays[i]) / (1.0 - eff_u) + q_delay_ms
 
     total_offered = float(np.sum(loads))
     drop_rate_pct = (
@@ -82,6 +94,7 @@ def compute_link_qos(
         "fct_ms": fct_ms,
         "drop_rate_pct": drop_rate_pct,
         "throughput_gbps": float(np.sum(delivered)),
+        "next_queues": next_queues,
     }
 
 
@@ -195,6 +208,7 @@ def route_od_with_strategy(
     gamma: float = 0.20,
     path_cache: dict | None = None,
     compute_spectrum: bool = True,
+    prev_queues: np.ndarray | None = None,
 ) -> dict:
     """Route an OD matrix (Gbps) under one of the 6 strategies and return QoS + Fiedler lambda_2."""
     edges = list(G.edges(data=True))
@@ -295,7 +309,7 @@ def route_od_with_strategy(
     caps = np.array([float(d["capacity"]) for _, _, d in edges])
     delays = np.array([float(d["base_delay"]) for _, _, d in edges])
     active = np.array([bool(d.get("active", True)) for _, _, d in edges])
-    qos = compute_link_qos(loads, caps, delays, active_mask=active)
+    qos = compute_link_qos(loads, caps, delays, active_mask=active, prev_queues=prev_queues)
 
     fiedler = 0.0
     eigs = np.zeros(5)
@@ -439,11 +453,14 @@ def run_multiseed_benchmark(
         test_start_t = lookback + split
         for s_name in ALL_STRATEGIES:
             pk, dly, drp, fct, thr, fied = [], [], [], [], [], []
+            q_state = np.zeros(obs_series.shape[1], dtype=np.float64)
+            # Realistic SDN telemetry polling lag (tau = 2 steps) for reactive baselines
+            lag_steps = 2
             for offset in range(len(test_preds)):
                 t = test_start_t + offset
                 if t >= timesteps:
                     break
-                lagged_l = obs_series[max(0, t - 1)]
+                lagged_l = obs_series[max(0, t - lag_steps)]
                 pred_l = test_preds[offset]
                 res = route_od_with_strategy(
                     G,
@@ -457,7 +474,9 @@ def run_multiseed_benchmark(
                     gamma=gamma,
                     path_cache=p_cache,
                     compute_spectrum=(offset % 2 == 0),
+                    prev_queues=q_state,
                 )
+                q_state = res["next_queues"]
                 pk.append(res["peak_util_pct"])
                 dly.append(res["p95_delay_ms"])
                 drp.append(res["drop_rate_pct"])
@@ -479,9 +498,22 @@ def run_multiseed_benchmark(
         ci = 1.96 * float(np.std(arr, ddof=1)) / np.sqrt(len(arr)) if len(arr) > 1 else 0.0
         return f"{mu:.{dec}f} ± {ci:.{dec}f}"
 
+    from scipy.stats import ttest_rel
+
+    prop_fct = np.asarray(per_strat_seed_metrics["Predictive + Spectral (Proposed)"]["fct_ms"], dtype=np.float64)
+
     summary_rows = []
     for s_name in ALL_STRATEGIES:
         m = per_strat_seed_metrics[s_name]
+        if s_name == "Predictive + Spectral (Proposed)":
+            p_str = "— (Ref)"
+        else:
+            other_fct = np.asarray(m["fct_ms"], dtype=np.float64)
+            if np.allclose(prop_fct, other_fct):
+                p_str = "1.000"
+            else:
+                _, p_val = ttest_rel(prop_fct, other_fct)
+                p_str = "<0.001" if p_val < 0.001 else f"{float(p_val):.3f}"
         summary_rows.append(
             {
                 "Routing Strategy": s_name,
@@ -491,6 +523,7 @@ def run_multiseed_benchmark(
                 "FCT (ms)": fmt_ci(m["fct_ms"], 2),
                 "Throughput (Gbps)": fmt_ci(m["throughput"], 1),
                 "Fiedler λ₂": fmt_ci(m["fiedler"], 4),
+                "p-val (vs Proposed)": p_str,
                 "_drop_mean": float(np.mean(m["drop_rate"])),
                 "_delay_mean": float(np.mean(m["p95_delay"])),
                 "_peak_mean": float(np.mean(m["peak_util"])),

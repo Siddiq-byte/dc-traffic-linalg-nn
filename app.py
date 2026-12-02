@@ -15,6 +15,7 @@ from src.linalg_ops import (
     analyze_traffic_svd,
     classify_congestion_states,
     compute_laplacian_spectrum,
+    decompose_traffic_lowrank_sparse,
 )
 from src.models import (
     TrafficGRU,
@@ -67,32 +68,37 @@ with st.sidebar:
     gamma = st.slider("γ (Spectral Balance Weight)", 0.00, 0.60, 0.20, 0.05)
     epochs = st.slider("Forecaster Training Epochs", 10, 30, 18, 2)
 
-# Top Quick Controls
-c_ds, c_sc, c_fc, c_rk = st.columns([1.8, 1.8, 1.2, 1.2])
+# Top Quick Controls (Unified Mode & Fabric Scale)
+c_ds, c_fs, c_sc, c_rk = st.columns([1.6, 1.3, 1.3, 1.0])
 with c_ds:
     dataset_mode = st.selectbox(
         "Dataset Source",
         [
-            "Synthetic Clos Fabric (Pod-8H)",
+            "Synthetic Clos Fabric",
             "Alibaba Cluster Trace GPU v2026 (Real Rx/Tx)",
         ],
         index=0,
     )
+is_ali_mode = dataset_mode == "Alibaba Cluster Trace GPU v2026 (Real Rx/Tx)"
+with c_fs:
+    fabric_scale = st.selectbox(
+        "Fabric Topology Scale",
+        ["Pod-8H (14 Nodes · 100G)", "Cluster-32H (44 Nodes · 400G)"],
+        index=0,
+        disabled=is_ali_mode,
+    )
 with c_sc:
     scenario = st.selectbox(
-        "Traffic Workload Scenario (100GbE / 400GbE Clos Fabric)",
+        "Traffic Workload Scenario",
         ["Link Failure", "Bursty", "Incast", "Hotspot", "Uniform"],
         index=0,
-        disabled=(dataset_mode != "Synthetic Clos Fabric (Pod-8H)"),
-    )
-with c_fc:
-    forecaster = st.selectbox(
-        "Active Neural Forecaster",
-        ["TCN-GRU-MHA (.keras)", "GRU (Live)", "MLP (Live)"],
-        index=0,
+        disabled=is_ali_mode,
     )
 with c_rk:
     svd_rank = st.slider("Traffic Matrix SVD Rank-k", 1, 5, 3, 1)
+
+fabric_preset = "Cluster-32H" if ("Cluster-32H" in fabric_scale and not is_ali_mode) else "Pod-8H"
+forecaster = "TCN-GRU-MHA (.keras)" if fabric_preset == "Pod-8H" else "GRU (Live)"
 
 
 def _pack_frame_for_canvas(
@@ -154,7 +160,10 @@ def _pack_frame_for_canvas(
 
     cable_util = {}
     cable_gbps = {}
-    spn_egress = {"SPN-0": 0.0, "SPN-1": 0.0}
+    all_spines = sorted([n for n, d_n in G.nodes(data=True) if d_n.get("role") == "spine"])
+    spn_egress = {s_n: 0.0 for s_n in all_spines}
+    for s_req in ("SPN-0", "SPN-1"):
+        spn_egress.setdefault(s_req, 0.0)
 
     for idx, (u, v, d) in enumerate(edges):
         ld = float(loads[idx])
@@ -176,7 +185,7 @@ def _pack_frame_for_canvas(
         cable_gbps[key] = max(cable_gbps.get(key, 0.0), round(ld, 1))
 
     trunk_cap = 400.0
-    for s_node in ("SPN-0", "SPN-1"):
+    for s_node in spn_egress:
         t_key = f"{s_node}|DC"
         cable_gbps[t_key] = round(spn_egress[s_node], 1)
         cable_util[t_key] = round(spn_egress[s_node] / trunk_cap, 3)
@@ -235,7 +244,27 @@ def load_alibaba_precomputed():
     return rep, bundle
 
 
-@st.cache_data(show_spinner="Initializing 100GbE Clos Fabric & Live Spectral Engine...")
+def _extract_topo_layout(G) -> tuple[list[dict], list[dict]]:
+    """Return data-driven node & bidirectional cable descriptors for 2D/3D canvas rendering."""
+    topo_nodes = [{"id": n, "role": d["role"]} for n, d in G.nodes(data=True)]
+    seen_cables = set()
+    topo_cables = []
+    for u, v, d in G.edges(data=True):
+        if d["tier"] == "host-leaf":
+            h_n = u if u.startswith("H-") else v
+            t_n = v if u.startswith("H-") else u
+            key, n1, n2 = f"{h_n}|{t_n}", h_n, t_n
+        else:
+            t_n = u if u.startswith("TOR-") else v
+            s_n = v if u.startswith("TOR-") else u
+            key, n1, n2 = f"{t_n}|{s_n}", t_n, s_n
+        if key not in seen_cables:
+            seen_cables.add(key)
+            topo_cables.append({"from": n1, "to": n2, "tier": d["tier"], "key": key})
+    return topo_nodes, topo_cables
+
+
+@st.cache_data(show_spinner="Initializing 100GbE/400GbE Clos Fabric & Live Spectral Engine...")
 def build_live_sdn_bundle(
     scen: str,
     fc_name: str,
@@ -244,8 +273,9 @@ def build_live_sdn_bundle(
     gamma_w: float,
     rank_k: int,
     n_epochs: int,
+    fabric_preset: str = "Pod-8H",
 ):
-    G, hosts = build_dc_fabric(preset="Pod-8H")
+    G, hosts = build_dc_fabric(preset=fabric_preset)
     degraded_keys = apply_scenario_impairments(G, scen)
     p_cache = precompute_shortest_paths(G, hosts)
 
@@ -267,7 +297,7 @@ def build_live_sdn_bundle(
     y_te_gbps = y[split:] * scale
 
     clos_keras_path = ARTIFACT_MODELS_DIR / "clos_forecaster.keras"
-    if fc_name == "TCN-GRU-MHA (.keras)" and clos_keras_path.exists():
+    if fabric_preset == "Pod-8H" and fc_name == "TCN-GRU-MHA (.keras)" and clos_keras_path.exists():
         # Zero retraining: load pretrained .keras model directly
         k_meta = load_clos_keras_meta()
         k_scale = float(k_meta["global_scale_gbps"])
@@ -416,8 +446,10 @@ def build_live_sdn_bundle(
         "laplacian_snap": laplacian_snap,
     }
 
+    topo_nodes, topo_cables = _extract_topo_layout(G)
     payload = {
         "scenario": scen,
+        "fabric_preset": fabric_preset,
         "forecaster": fc_name,
         "alpha": alpha_w,
         "beta": beta_w,
@@ -432,6 +464,12 @@ def build_live_sdn_bundle(
         "default_strategy": "Predictive + Spectral (Proposed)",
         "timelines": timelines,
         "svd_timeline": svd_timeline,
+        "topo_nodes": topo_nodes,
+        "topo_cables": topo_cables,
+        "fiedler_vec": {
+            n: round(float(v), 4)
+            for n, v in zip(laplacian_snap["node_order"], laplacian_snap["fiedler_vector"])
+        },
     }
     return (
         payload,
@@ -446,7 +484,7 @@ def build_live_sdn_bundle(
 
 
 @st.cache_data(show_spinner="Running 5-Seed Statistical Benchmark & 2×2 Ablation Study...")
-def cached_multiseed_study(scen: str, alpha_w: float, beta_w: float, gamma_w: float):
+def cached_multiseed_study(scen: str, alpha_w: float, beta_w: float, gamma_w: float, preset_key: str = "Pod-8H"):
     return run_multiseed_benchmark(
         scenario=scen,
         seeds=(42, 101, 202, 303, 404),
@@ -456,7 +494,7 @@ def cached_multiseed_study(scen: str, alpha_w: float, beta_w: float, gamma_w: fl
         alpha=alpha_w,
         beta=beta_w,
         gamma=gamma_w,
-        preset="Pod-8H",
+        preset=preset_key,
     )
 
 
@@ -626,8 +664,10 @@ def build_alibaba_sdn_bundle(alpha_w: float, beta_w: float, gamma_w: float, rank
         "ali_bundle": bundle,
         "snap_idx": snap_idx,
     }
+    topo_nodes, topo_cables = _extract_topo_layout(G)
     payload = {
         "scenario": "Alibaba GPU v2026",
+        "fabric_preset": "Pod-8H",
         "forecaster": "TCN-GRU-MHA (.keras)",
         "alpha": alpha_w,
         "beta": beta_w,
@@ -642,6 +682,12 @@ def build_alibaba_sdn_bundle(alpha_w: float, beta_w: float, gamma_w: float, rank
         "default_strategy": "Predictive + Spectral (Proposed)",
         "timelines": timelines,
         "svd_timeline": svd_timeline,
+        "topo_nodes": topo_nodes,
+        "topo_cables": topo_cables,
+        "fiedler_vec": {
+            n: round(float(v), 4)
+            for n, v in zip(laplacian_snap["node_order"], laplacian_snap["fiedler_vector"])
+        },
     }
     return payload, ali_eval, ali_eval, 0.0, 0.0, svd_full, sample_openflow_rules, extras
 
@@ -673,7 +719,7 @@ if dataset_mode == "Alibaba Cluster Trace GPU v2026 (Real Rx/Tx)":
     m5.metric("H=1 TX MAE", f"{rep['test_metrics_gibps']['h1_tx']['mae']:.4f} GiB/s")
     m6.metric("Congestion Acc", f"{rep['classification_report']['accuracy']*100:.1f}%")
 else:
-    st.caption("🧪 **SYNTHETIC DATA MODE** — `Pod-8H` 100GbE/400GbE Leaf-Spine Clos Fabric Simulation (Mice + Pareto Elephant OD Tensor)")
+    st.caption(f"🧪 **SYNTHETIC DATA MODE** — `{fabric_preset}` 100GbE/400GbE Leaf-Spine Clos Fabric Simulation (Mice + Pareto Elephant OD Tensor)")
     (
         payload,
         mlp_eval,
@@ -683,448 +729,268 @@ else:
         svd_full,
         openflow_rules_map,
         extras,
-    ) = build_live_sdn_bundle(scenario, forecaster, alpha, beta, gamma, svd_rank, epochs)
+    ) = build_live_sdn_bundle(scenario, forecaster, alpha, beta, gamma, svd_rank, epochs, fabric_preset)
 
-# 1. Live 60 FPS Interactive 100G/400G SDN Fabric & Real-Time Math Engine
-components.html(build_simulation_html(payload), height=965, scrolling=False)
+# 1. Live 60 FPS Interactive 100G/400G SDN Fabric Schematic
+components.html(build_simulation_html(payload), height=855, scrolling=False)
 
-# 2. Research-Grade Evaluation & Laboratories
-tab_la, tab_m2r, tab2, tab1, tab3, tab4 = st.tabs(
+st.divider()
+st.subheader("1. 5-Seed Statistical Routing Benchmark & 2×2 Ablation (Lag τ = 2)")
+ms_summary, ms_ablation = cached_multiseed_study(scenario, alpha, beta, gamma, fabric_preset)
+st.caption(
+    f"Held-out 5-seed evaluation on `{scenario}` workload (`{fabric_preset}`, Mean ± 95% CI, stateful switch queueing + τ=2 telemetry lag)."
+)
+disp_cols = [
+    "Routing Strategy",
+    "Peak Util (%)",
+    "p95 Delay (ms)",
+    "Drop Rate (%)",
+    "FCT (ms)",
+    "Throughput (Gbps)",
+    "Fiedler λ₂",
+    "p-val (vs Proposed)",
+]
+st.dataframe(pd.DataFrame(ms_summary)[disp_cols], use_container_width=True, hide_index=True)
+
+c_chart, c_abl = st.columns([1.15, 1.0])
+with c_chart:
+    df_plot = pd.DataFrame(ms_summary)
+    fig_qos = go.Figure()
+    fig_qos.add_trace(go.Bar(name="Drop Rate (%)", x=df_plot["Routing Strategy"], y=df_plot["_drop_mean"], marker_color="#ff5a5f"))
+    fig_qos.add_trace(go.Bar(name="Flow Completion Time (ms)", x=df_plot["Routing Strategy"], y=df_plot["_fct_mean"], marker_color="#38bdf8"))
+    fig_qos.update_layout(
+        barmode="group",
+        title=f"5-Seed Mean Drop Rate & FCT — {scenario}",
+        paper_bgcolor="#060c1d",
+        plot_bgcolor="#091229",
+        font=dict(color="#e2e8f0"),
+        height=290,
+        margin=dict(l=20, r=20, t=42, b=20),
+    )
+    st.plotly_chart(fig_qos, use_container_width=True)
+
+with c_abl:
+    st.markdown("**2×2 Ablation Matrix (Isolating Neural Forecast vs. Spectral λ₂)**")
+    st.dataframe(pd.DataFrame(ms_ablation), use_container_width=True, hide_index=True)
+    st.download_button(
+        label="⬇️ Export Benchmark Summary (CSV)",
+        data=pd.DataFrame(ms_summary)[disp_cols].to_csv(index=False),
+        file_name=f"benchmark_{scenario.lower().replace(' ', '_')}.csv",
+        mime="text/csv",
+    )
+
+st.divider()
+st.subheader("2. Deep Learning Traffic Forecasting & Congestion Evaluation")
+fc_df = pd.DataFrame(
     [
-        "📐 Linear Algebra Lab (A, D, L, SVD)",
-        "🔬 Math-to-Routing Pipeline",
-        "🧠 AI Prediction & Congestion Lab",
-        "📊 5-Seed Benchmark (95% CI) & 2×2 Ablation",
-        "🌐 Hyperscale 64-Host Clos SVD & λ₂",
-        "🔌 OpenFlow 1.3 / Ryu WCMP Export",
+        {
+            "Model": "GRU (Primary Forecaster)",
+            "MAE (Gbps)": round(gru_eval["mae"], 2),
+            "RMSE (Gbps)": round(gru_eval["rmse"], 2),
+            "MAPE (%)": round(gru_eval["mape"], 1),
+            "Precision": round(gru_eval["precision"] or 0.0, 2),
+            "Recall": round(gru_eval["recall"] or 0.0, 2),
+            "High-Cong F1": round(gru_eval["f1"] or 0.0, 2),
+            "3-Class Macro-F1": round(gru_eval["macro_f1_3class"] or 0.0, 2),
+            "TP/FP/FN": f"{gru_eval['tp']}/{gru_eval['fp']}/{gru_eval['fn']}",
+            "Train (ms)": round(gru_ms, 0),
+        },
+        {
+            "Model": "MLP (Feed-Forward Baseline)",
+            "MAE (Gbps)": round(mlp_eval["mae"], 2),
+            "RMSE (Gbps)": round(mlp_eval["rmse"], 2),
+            "MAPE (%)": round(mlp_eval["mape"], 1),
+            "Precision": round(mlp_eval["precision"] or 0.0, 2),
+            "Recall": round(mlp_eval["recall"] or 0.0, 2),
+            "High-Cong F1": round(mlp_eval["f1"] or 0.0, 2),
+            "3-Class Macro-F1": round(mlp_eval["macro_f1_3class"] or 0.0, 2),
+            "TP/FP/FN": f"{mlp_eval['tp']}/{mlp_eval['fp']}/{mlp_eval['fn']}",
+            "Train (ms)": round(mlp_ms, 0),
+        },
     ]
 )
+st.dataframe(fc_df, use_container_width=True, hide_index=True)
 
-with tab_la:
-    lsnap = extras["laplacian_snap"]
-    nodes_ord = lsnap["node_order"]
-    A_mat, D_mat, L_mat = lsnap["adjacency"], lsnap["degree"], lsnap["laplacian"]
-    sym_err = float(np.max(np.abs(L_mat - L_mat.T)))
-    row_err = float(np.max(np.abs(L_mat.sum(axis=1))))
+c_fc1, c_fc2 = st.columns([1.3, 1.0])
+with c_fc1:
+    fig_ts = go.Figure()
+    fig_ts.add_trace(go.Scatter(y=extras["y_te_peak"], name="Actual Peak Link (Gbps)", line=dict(color="#38bdf8", width=2.2)))
+    fig_ts.add_trace(go.Scatter(y=extras["gru_te_peak"], name="GRU Forecast (Gbps)", line=dict(color="#34d399", width=2.0, dash="dash")))
+    fig_ts.add_trace(go.Scatter(y=extras["mlp_te_peak"], name="MLP Forecast (Gbps)", line=dict(color="#fbbf24", width=1.8, dash="dot")))
+    fig_ts.update_layout(
+        title="Held-Out Test Split: Actual vs. Predicted Peak Link Load",
+        yaxis_title="Gbps",
+        paper_bgcolor="#060c1d",
+        plot_bgcolor="#091229",
+        font=dict(color="#e2e8f0"),
+        height=280,
+        margin=dict(l=20, r=20, t=40, b=20),
+    )
+    st.plotly_chart(fig_ts, use_container_width=True)
 
-    m_l1, m_l2, m_l3, m_l4 = st.columns(4)
-    m_l1.metric("Matrix Dimensions", f"{L_mat.shape[0]} × {L_mat.shape[1]}")
-    m_l2.metric("Symmetry ||L - Lᵀ||∞", f"{sym_err:.2e}")
-    m_l3.metric("Row-Sum ||L·1||∞", f"{row_err:.2e}")
-    m_l4.metric("Fiedler λ₂ (t=65)", f"{lsnap['fiedler_value']:.4f}")
+with c_fc2:
+    snap_states = classify_congestion_states(np.asarray(extras["snap_loads"]), np.asarray(extras["edge_caps"]))
+    cong_rows = [
+        {
+            "Link": extras["edge_labels"][i],
+            "Cap (G)": extras["edge_caps"][i],
+            "Current (G)": round(extras["snap_loads"][i], 1),
+            "Pred (G)": round(extras["snap_pred"][i], 1),
+            "Util (%)": round(extras["snap_loads"][i] / max(extras["edge_caps"][i], 1.0) * 100.0, 1),
+            "State": snap_states[i],
+        }
+        for i in range(len(extras["edge_labels"]))
+    ]
+    st.markdown("**Per-Link Congestion State Snapshot (Proposed)**")
+    st.dataframe(pd.DataFrame(cong_rows).sort_values("Util (%)", ascending=False), use_container_width=True, hide_index=True, height=245)
 
-    c_a, c_d, c_l = st.columns(3)
-    for col_box, title_txt, mat_data, cscale in [
-        (c_a, "Adjacency Matrix A (Residual-Weighted)", A_mat, "Blues"),
-        (c_d, "Degree Matrix D (Node Connectivity)", D_mat, "Teal"),
-        (c_l, "Graph Laplacian L = D − A", L_mat, "RdBu_r"),
-    ]:
-        with col_box:
-            fig_m = go.Figure(
-                data=go.Heatmap(
-                    z=mat_data,
-                    x=nodes_ord,
-                    y=nodes_ord,
-                    colorscale=cscale,
-                    hovertemplate="%{y} ↔ %{x}: %{z:.3f}<extra></extra>",
-                )
-            )
-            fig_m.update_layout(
-                title=title_txt,
-                paper_bgcolor="#060c1d",
-                plot_bgcolor="#091229",
-                font=dict(color="#e2e8f0", size=10),
-                height=320,
-                margin=dict(l=10, r=10, t=38, b=10),
-            )
-            st.plotly_chart(fig_m, use_container_width=True)
+if "ali_report" in extras:
+    st.markdown("**Alibaba GPU v2026 — Multi-Horizon `.keras` RX/TX Inference & Classification Report**")
+    ali_m = load_keras_model_cached("alibaba_forecaster.keras")
+    ali_rep = extras["ali_report"]
+    ali_bnd = extras["ali_bundle"]
+    srvs = sorted(set(ali_bnd["meta_servers"].tolist()))
+    c_as1, c_as2 = st.columns([1.2, 1.5])
+    with c_as1:
+        sel_s = st.selectbox("Server ID", srvs, index=0)
+    with c_as2:
+        h_pick = st.radio("Forecasting Horizon", [1, 3, 6], horizontal=True, format_func=lambda h: f"t + {h} hour(s)")
+    ms = ali_bnd["meta_servers"] == sel_s
+    Xs = ((ali_bnd["X_test"][ms] - ali_bnd["scaler_mean"]) / ali_bnd["scaler_std"]).astype(np.float32)
+    ys = ali_bnd["y_test"][ms]
+    ts = ali_bnd["meta_t"][ms]
+    ps = np.clip(np.expm1(np.clip(ali_m.predict(Xs, verbose=0), -2.0, 10.0)), 0.0, None)
+    hi = h_pick - 1
+    crx, ctx_col = st.columns(2)
+    with crx:
+        frx = go.Figure()
+        frx.add_trace(go.Scatter(x=ts + h_pick, y=ys[:, hi, 0], name="Actual RX (GiB/s)", line=dict(color="#38bdf8", width=2.2)))
+        frx.add_trace(go.Scatter(x=ts + h_pick, y=ps[:, hi, 0], name="Predicted RX (.keras)", line=dict(color="#34d399", width=2.0, dash="dash")))
+        frx.update_layout(title=f"Server {sel_s} — RX (t+{h_pick}h)", yaxis_title="GiB/s", paper_bgcolor="#060c1d", plot_bgcolor="#091229", font=dict(color="#e2e8f0"), height=260, margin=dict(l=20, r=20, t=38, b=20))
+        st.plotly_chart(frx, use_container_width=True)
+    with ctx_col:
+        ftx = go.Figure()
+        ftx.add_trace(go.Scatter(x=ts + h_pick, y=ys[:, hi, 1], name="Actual TX (GiB/s)", line=dict(color="#fbbf24", width=2.2)))
+        ftx.add_trace(go.Scatter(x=ts + h_pick, y=ps[:, hi, 1], name="Predicted TX (.keras)", line=dict(color="#a78bfa", width=2.0, dash="dash")))
+        ftx.update_layout(title=f"Server {sel_s} — TX (t+{h_pick}h)", yaxis_title="GiB/s", paper_bgcolor="#060c1d", plot_bgcolor="#091229", font=dict(color="#e2e8f0"), height=260, margin=dict(l=20, r=20, t=38, b=20))
+        st.plotly_chart(ftx, use_container_width=True)
 
-    c_node, c_eig = st.columns([1.0, 1.3])
-    with c_node:
-        sel_node = st.selectbox("Inspect Node Connections & Degree", nodes_ord, index=8)
-        n_idx = nodes_ord.index(sel_node)
-        neighbors = [
-            {"Neighbor": nodes_ord[j], "Residual Weight": round(float(A_mat[n_idx, j]), 4)}
-            for j in range(len(nodes_ord))
-            if A_mat[n_idx, j] > 0
-        ]
-        st.markdown(f"**{sel_node}** weighted degree `D[{n_idx},{n_idx}] = {D_mat[n_idx, n_idx]:.4f}`")
-        st.dataframe(pd.DataFrame(neighbors), use_container_width=True, hide_index=True)
+    cr_rows = [
+        {"Class": cn, **{k: round(v, 4) if isinstance(v, float) else v for k, v in cv.items()}}
+        for cn, cv in ali_rep["classification_report"].items()
+        if isinstance(cv, dict)
+    ]
+    st.dataframe(pd.DataFrame(cr_rows), use_container_width=True, hide_index=True)
 
-    with c_eig:
-        eigs_all = lsnap["eigenvalues"]
-        fig_eigs = go.Figure(
-            go.Bar(
-                x=[f"λ{i+1}" for i in range(len(eigs_all))],
-                y=eigs_all,
-                marker_color=["#34d399" if i == 1 else "#38bdf8" for i in range(len(eigs_all))],
+st.divider()
+st.subheader("3. Spectral Graph Theory (A, D, L = D − A, λ₂) & SVD Traffic Decomposition")
+lsnap = extras["laplacian_snap"]
+nodes_ord = lsnap["node_order"]
+A_mat, D_mat, L_mat = lsnap["adjacency"], lsnap["degree"], lsnap["laplacian"]
+sym_err = float(np.max(np.abs(L_mat - L_mat.T)))
+row_err = float(np.max(np.abs(L_mat.sum(axis=1))))
+
+m_l1, m_l2, m_l3, m_l4 = st.columns(4)
+m_l1.metric("Matrix Dimensions", f"{L_mat.shape[0]} × {L_mat.shape[1]}")
+m_l2.metric("Symmetry ||L - Lᵀ||∞", f"{sym_err:.2e}")
+m_l3.metric("Row-Sum ||L·1||∞", f"{row_err:.2e}")
+m_l4.metric("Fiedler λ₂ (Peak Step)", f"{lsnap['fiedler_value']:.4f}")
+
+c_a, c_d, c_l = st.columns(3)
+for col_box, title_txt, mat_data, cscale in [
+    (c_a, "Adjacency Matrix A (Residual-Weighted)", A_mat, "Blues"),
+    (c_d, "Degree Matrix D (Node Connectivity)", D_mat, "Teal"),
+    (c_l, "Graph Laplacian L = D − A", L_mat, "RdBu_r"),
+]:
+    with col_box:
+        fig_m = go.Figure(
+            data=go.Heatmap(
+                z=mat_data,
+                x=nodes_ord,
+                y=nodes_ord,
+                colorscale=cscale,
+                hovertemplate="%{y} ↔ %{x}: %{z:.3f}<extra></extra>",
             )
         )
-        fig_eigs.update_layout(
-            title="Full Laplacian Eigenspectrum (λ₂ Fiedler Highlighted in Green)",
+        fig_m.update_layout(
+            title=title_txt,
             paper_bgcolor="#060c1d",
             plot_bgcolor="#091229",
-            font=dict(color="#e2e8f0"),
-            height=290,
-            margin=dict(l=20, r=20, t=40, b=20),
+            font=dict(color="#e2e8f0", size=10),
+            height=300,
+            margin=dict(l=10, r=10, t=38, b=10),
         )
-        st.plotly_chart(fig_eigs, use_container_width=True)
+        st.plotly_chart(fig_m, use_container_width=True)
 
-    st.markdown(
-        f"**Traffic Matrix SVD Reconstruction (`T ≈ UₖΣₖVₖᵀ`, Rank-{svd_rank}: {svd_full['top_k_energy_pct']:.1f}% Energy, RMSE = {svd_full['recon_rmse']:.3f} Gbps)**"
+c_eig, c_svd = st.columns(2)
+with c_eig:
+    eigs_all = lsnap["eigenvalues"]
+    fig_eigs = go.Figure(
+        go.Bar(
+            x=[f"λ{i+1}" for i in range(len(eigs_all))],
+            y=eigs_all,
+            marker_color=["#34d399" if i == 1 else "#38bdf8" for i in range(len(eigs_all))],
+        )
     )
-    T_orig = extras["T_flat"][:80, :32]
-    T_rec = svd_full["approx_matrix"][:80, :32]
-    c_sv1, c_sv2, c_sv3 = st.columns(3)
-    with c_sv1:
-        fig_to = go.Figure(go.Heatmap(z=T_orig, colorscale="Viridis"))
-        fig_to.update_layout(title=f"Original Traffic Matrix T ({T_orig.shape[0]}×{T_orig.shape[1]})", paper_bgcolor="#060c1d", font=dict(color="#e2e8f0"), height=260, margin=dict(l=10, r=10, t=35, b=10))
-        st.plotly_chart(fig_to, use_container_width=True)
-    with c_sv2:
-        fig_tr = go.Figure(go.Heatmap(z=T_rec, colorscale="Viridis"))
-        fig_tr.update_layout(title=f"Rank-{svd_rank} Reconstructed T̂", paper_bgcolor="#060c1d", font=dict(color="#e2e8f0"), height=260, margin=dict(l=10, r=10, t=35, b=10))
-        st.plotly_chart(fig_tr, use_container_width=True)
-    with c_sv3:
-        fig_vt = go.Figure(go.Heatmap(z=svd_full["Vt_k"][:, :32], colorscale="Ice"))
-        fig_vt.update_layout(title=f"Dominant Right Singular Vectors Vₖᵀ", paper_bgcolor="#060c1d", font=dict(color="#e2e8f0"), height=260, margin=dict(l=10, r=10, t=35, b=10))
-        st.plotly_chart(fig_vt, use_container_width=True)
+    fig_eigs.update_layout(
+        title="Full Laplacian Eigenspectrum (λ₂ Fiedler Highlighted)",
+        paper_bgcolor="#060c1d",
+        plot_bgcolor="#091229",
+        font=dict(color="#e2e8f0"),
+        height=270,
+        margin=dict(l=20, r=20, t=40, b=20),
+    )
+    st.plotly_chart(fig_eigs, use_container_width=True)
 
-with tab_m2r:
-    st.markdown("**Interactive Mathematics-to-Routing Decision Trace (`Topology → A, D, L → v₂ → Neural Forecast ŷ → C(e) → WCMP → QoS`)**")
+with c_svd:
+    decomp = decompose_traffic_lowrank_sparse(extras["T_flat"][:80, :32], rank=svd_rank)
+    anom_scores = decomp["anomaly_scores"]
+    anom_thresh = float(np.mean(anom_scores) + 1.5 * np.std(anom_scores))
+    fig_anom = go.Figure()
+    fig_anom.add_trace(
+        go.Bar(
+            x=list(range(len(anom_scores))),
+            y=anom_scores,
+            name="Sparse Residual ||S_t||₂",
+            marker_color=["#ff5a5f" if v >= anom_thresh else "#38bdf8" for v in anom_scores],
+        )
+    )
+    fig_anom.add_hline(y=anom_thresh, line_dash="dash", line_color="#fbbf24", annotation_text="μ + 1.5σ Anomaly Threshold")
+    fig_anom.update_layout(
+        title=f"SVD Low-Rank + Sparse Anomaly (T = L_k + S, Rank-{svd_rank}: {decomp['top_k_energy_pct']:.1f}% Energy)",
+        xaxis_title="Timestep t",
+        yaxis_title="||S_t||₂ (Gbps)",
+        paper_bgcolor="#060c1d",
+        plot_bgcolor="#091229",
+        font=dict(color="#e2e8f0"),
+        height=270,
+        margin=dict(l=20, r=20, t=40, b=20),
+    )
+    st.plotly_chart(fig_anom, use_container_width=True)
+
+with st.expander("Advanced Details: Math-to-Routing Step Inspector, 64-Host SVD Scaling & OpenFlow 1.3 Export"):
     tl_pr = payload["timelines"]["Predictive + Spectral (Proposed)"]
     tl_sp = payload["timelines"]["Shortest-Path"]
     max_step = max(1, len(tl_pr) - 1)
     min_step = 0 if max_step <= 20 else min(15, max_step - 1)
     def_step = min(max_step // 2 if max_step <= 20 else 65, max_step)
-    step_t = st.slider(
-        "Inspect Routing Timestep t",
-        min_step,
-        max_step,
-        def_step,
-        1,
-        key=f"m2r_step_{payload['scenario']}",
-    )
+    step_t = st.slider("Inspect Routing Timestep t", min_step, max_step, def_step, 1, key=f"m2r_step_{payload['scenario']}")
     step_t = max(0, min(step_t, len(tl_pr) - 1))
-    fr_pr = tl_pr[step_t]
-    fr_sp = tl_sp[step_t]
-
-    st.markdown(
-        f"At **t = {step_t}** (`{payload['scenario']}`), the pre-routing Graph Laplacian $L = D - A$ has Fiedler $\\lambda_2 = {fr_pr['fiedler']:.4f}$. "
-        f"Using `{payload['forecaster']}` predicted peak load `{fr_pr['pred_peak']:.1f} Gbps`, the controller evaluates both spine paths:"
-    )
+    fr_pr, fr_sp = tl_pr[step_t], tl_sp[step_t]
     m2r_df = pd.DataFrame(
         [
-            {
-                "Candidate Path": "Leaf → SPN-0 → Leaf",
-                "α·Û (Util)": round(alpha * fr_pr["spn0_u"], 4),
-                "β·D (Delay)": round(beta * fr_pr["spn0_d"], 4),
-                "γ·S (Spectral)": round(gamma * fr_pr["spn0_s"], 4),
-                "Total Path Cost C(p)": fr_pr["spn0_cost"],
-                "WCMP Split (%)": fr_pr["spn0_share"],
-            },
-            {
-                "Candidate Path": "Leaf → SPN-1 → Leaf",
-                "α·Û (Util)": round(alpha * fr_pr["spn1_u"], 4),
-                "β·D (Delay)": round(beta * fr_pr["spn1_d"], 4),
-                "γ·S (Spectral)": round(gamma * fr_pr["spn1_s"], 4),
-                "Total Path Cost C(p)": fr_pr["spn1_cost"],
-                "WCMP Split (%)": fr_pr["spn1_share"],
-            },
+            {"Candidate Path": "Leaf → SPN-0 → Leaf", "α·Û": round(alpha * fr_pr["spn0_u"], 4), "β·D": round(beta * fr_pr["spn0_d"], 4), "γ·S": round(gamma * fr_pr["spn0_s"], 4), "C(p)": fr_pr["spn0_cost"], "WCMP (%)": fr_pr["spn0_share"]},
+            {"Candidate Path": "Leaf → SPN-1 → Leaf", "α·Û": round(alpha * fr_pr["spn1_u"], 4), "β·D": round(beta * fr_pr["spn1_d"], 4), "γ·S": round(gamma * fr_pr["spn1_s"], 4), "C(p)": fr_pr["spn1_cost"], "WCMP (%)": fr_pr["spn1_share"]},
         ]
     )
     st.dataframe(m2r_df, use_container_width=True, hide_index=True)
-    winner_spn = "SPN-0" if fr_pr["spn0_cost"] <= fr_pr["spn1_cost"] else "SPN-1"
-    st.success(
-        f"**Decision:** `{winner_spn}` has lower composite cost and receives **{max(fr_pr['spn0_share'], fr_pr['spn1_share']):.1f}%** WCMP weight. "
-        f"**Outcome vs Shortest-Path:** Drop Rate `{fr_pr['drop_rate']:.2f}%` vs `{fr_sp['drop_rate']:.2f}%` · "
-        f"p95 Delay `{fr_pr['p95_delay']:.2f} ms` vs `{fr_sp['p95_delay']:.2f} ms` · FCT `{fr_pr['fct_ms']:.2f} ms` vs `{fr_sp['fct_ms']:.2f} ms`."
-    )
 
-with tab2:
-    st.markdown(
-        "**Next-Step Load Forecasting, Confusion Counts & Per-Link Congestion Monitoring (Held-Out Test Split, High ≥ 75 Gbps)**"
-    )
-    fc_df = pd.DataFrame(
-        [
-            {
-                "Model": "GRU (Primary Forecaster)",
-                "MAE (Gbps)": round(gru_eval["mae"], 2),
-                "RMSE (Gbps)": round(gru_eval["rmse"], 2),
-                "MAPE (%)": round(gru_eval["mape"], 1),
-                "Precision": round(gru_eval["precision"] or 0.0, 2),
-                "Recall": round(gru_eval["recall"] or 0.0, 2),
-                "High-Cong F1": round(gru_eval["f1"] or 0.0, 2),
-                "3-Class Macro-F1": round(gru_eval["macro_f1_3class"] or 0.0, 2),
-                "TP/FP/FN": f"{gru_eval['tp']}/{gru_eval['fp']}/{gru_eval['fn']}",
-                "Train (ms)": round(gru_ms, 0),
-            },
-            {
-                "Model": "MLP (Feed-Forward Baseline)",
-                "MAE (Gbps)": round(mlp_eval["mae"], 2),
-                "RMSE (Gbps)": round(mlp_eval["rmse"], 2),
-                "MAPE (%)": round(mlp_eval["mape"], 1),
-                "Precision": round(mlp_eval["precision"] or 0.0, 2),
-                "Recall": round(mlp_eval["recall"] or 0.0, 2),
-                "High-Cong F1": round(mlp_eval["f1"] or 0.0, 2),
-                "3-Class Macro-F1": round(mlp_eval["macro_f1_3class"] or 0.0, 2),
-                "TP/FP/FN": f"{mlp_eval['tp']}/{mlp_eval['fp']}/{mlp_eval['fn']}",
-                "Train (ms)": round(mlp_ms, 0),
-            },
-        ]
-    )
-    st.dataframe(fc_df, use_container_width=True, hide_index=True)
-
-    c_fc1, c_fc2 = st.columns([1.3, 1.0])
-    with c_fc1:
-        fig_ts = go.Figure()
-        fig_ts.add_trace(go.Scatter(y=extras["y_te_peak"], name="Actual Peak Link (Gbps)", line=dict(color="#38bdf8", width=2.2)))
-        fig_ts.add_trace(go.Scatter(y=extras["gru_te_peak"], name="GRU Forecast (Gbps)", line=dict(color="#34d399", width=2.0, dash="dash")))
-        fig_ts.add_trace(go.Scatter(y=extras["mlp_te_peak"], name="MLP Forecast (Gbps)", line=dict(color="#fbbf24", width=1.8, dash="dot")))
-        fig_ts.update_layout(
-            title="Held-Out Test Split: Actual vs GRU vs MLP Peak Link Load",
-            yaxis_title="Gbps",
-            paper_bgcolor="#060c1d",
-            plot_bgcolor="#091229",
-            font=dict(color="#e2e8f0"),
-            height=290,
-            margin=dict(l=20, r=20, t=40, b=20),
-        )
-        st.plotly_chart(fig_ts, use_container_width=True)
-
-    with c_fc2:
-        snap_states = classify_congestion_states(
-            np.asarray(extras["snap_loads"]), np.asarray(extras["edge_caps"])
-        )
-        cong_rows = [
-            {
-                "Link": extras["edge_labels"][i],
-                "Cap (G)": extras["edge_caps"][i],
-                "Current (G)": round(extras["snap_loads"][i], 1),
-                "Pred (G)": round(extras["snap_pred"][i], 1),
-                "Util (%)": round(extras["snap_loads"][i] / max(extras["edge_caps"][i], 1.0) * 100.0, 1),
-                "State": snap_states[i],
-            }
-            for i in range(len(extras["edge_labels"]))
-        ]
-        st.markdown("**Per-Link Congestion State Snapshot (Proposed)**")
-        st.dataframe(
-            pd.DataFrame(cong_rows).sort_values("Util (%)", ascending=False),
-            use_container_width=True,
-            hide_index=True,
-            height=255,
-        )
-
-    if "ali_report" in extras:
-        st.divider()
-        st.markdown("### Alibaba GPU v2026 — Server-Level Multi-Horizon `.keras` Inference & Classification Report")
-        ali_m = load_keras_model_cached("alibaba_forecaster.keras")
-        ali_rep = extras["ali_report"]
-        ali_bnd = extras["ali_bundle"]
-        srvs = sorted(set(ali_bnd["meta_servers"].tolist()))
-        sel_s = st.selectbox("Select Server ID for Multi-Horizon RX/TX Forecast", srvs, index=0)
-        ms = ali_bnd["meta_servers"] == sel_s
-        Xs = ((ali_bnd["X_test"][ms] - ali_bnd["scaler_mean"]) / ali_bnd["scaler_std"]).astype(np.float32)
-        ys = ali_bnd["y_test"][ms]
-        ts = ali_bnd["meta_t"][ms]
-        ps = np.clip(np.expm1(np.clip(ali_m.predict(Xs, verbose=0), -2.0, 10.0)), 0.0, None)
-        h_pick = st.radio("Forecasting Horizon", [1, 3, 6], horizontal=True, format_func=lambda h: f"t + {h} hour(s)")
-        hi = h_pick - 1
-        crx, ctx_col = st.columns(2)
-        with crx:
-            frx = go.Figure()
-            frx.add_trace(go.Scatter(x=ts + h_pick, y=ys[:, hi, 0], name="Actual RX (GiB/s)", line=dict(color="#38bdf8", width=2.2)))
-            frx.add_trace(go.Scatter(x=ts + h_pick, y=ps[:, hi, 0], name="Predicted RX (.keras)", line=dict(color="#34d399", width=2.0, dash="dash")))
-            frx.update_layout(title=f"Server {sel_s} — RX (t+{h_pick}h)", yaxis_title="GiB/s", paper_bgcolor="#060c1d", plot_bgcolor="#091229", font=dict(color="#e2e8f0"), height=280, margin=dict(l=20, r=20, t=38, b=20))
-            st.plotly_chart(frx, use_container_width=True)
-        with ctx_col:
-            ftx = go.Figure()
-            ftx.add_trace(go.Scatter(x=ts + h_pick, y=ys[:, hi, 1], name="Actual TX (GiB/s)", line=dict(color="#fbbf24", width=2.2)))
-            ftx.add_trace(go.Scatter(x=ts + h_pick, y=ps[:, hi, 1], name="Predicted TX (.keras)", line=dict(color="#a78bfa", width=2.0, dash="dash")))
-            ftx.update_layout(title=f"Server {sel_s} — TX (t+{h_pick}h)", yaxis_title="GiB/s", paper_bgcolor="#060c1d", plot_bgcolor="#091229", font=dict(color="#e2e8f0"), height=280, margin=dict(l=20, r=20, t=38, b=20))
-            st.plotly_chart(ftx, use_container_width=True)
-
-        cr_rows = [
-            {"Class": cn, **{k: round(v, 4) if isinstance(v, float) else v for k, v in cv.items()}}
-            for cn, cv in ali_rep["classification_report"].items()
-            if isinstance(cv, dict)
-        ]
-        st.dataframe(pd.DataFrame(cr_rows), use_container_width=True, hide_index=True)
-
-with tab1:
-    ms_summary, ms_ablation = cached_multiseed_study(scenario, alpha, beta, gamma)
-    st.markdown(
-        f"**5-Seed Held-Out Statistical Benchmark — `{scenario}` Workload (100GbE Clos Fabric, Mean ± 95% CI)**"
-    )
-    disp_cols = [
-        "Routing Strategy",
-        "Peak Util (%)",
-        "p95 Delay (ms)",
-        "Drop Rate (%)",
-        "FCT (ms)",
-        "Throughput (Gbps)",
-        "Fiedler λ₂",
-    ]
-    st.dataframe(
-        pd.DataFrame(ms_summary)[disp_cols], use_container_width=True, hide_index=True
-    )
-
-    c_chart, c_abl = st.columns([1.15, 1.0])
-    with c_chart:
-        df_plot = pd.DataFrame(ms_summary)
-        fig_qos = go.Figure()
-        fig_qos.add_trace(
-            go.Bar(
-                name="Drop Rate (%)",
-                x=df_plot["Routing Strategy"],
-                y=df_plot["_drop_mean"],
-                marker_color="#ff5a5f",
-            )
-        )
-        fig_qos.add_trace(
-            go.Bar(
-                name="Flow Completion Time (ms)",
-                x=df_plot["Routing Strategy"],
-                y=df_plot["_fct_mean"],
-                marker_color="#38bdf8",
-            )
-        )
-        fig_qos.update_layout(
-            barmode="group",
-            title=f"5-Seed Mean Drop Rate & FCT — {scenario}",
-            paper_bgcolor="#060c1d",
-            plot_bgcolor="#091229",
-            font=dict(color="#e2e8f0"),
-            height=300,
-            margin=dict(l=20, r=20, t=42, b=20),
-        )
-        st.plotly_chart(fig_qos, use_container_width=True)
-
-    with c_abl:
-        st.markdown("**2×2 Ablation Matrix (Isolating GRU Forecast vs. Spectral λ₂)**")
-        st.dataframe(pd.DataFrame(ms_ablation), use_container_width=True, hide_index=True)
-        st.download_button(
-            label="⬇️ Export Benchmark Summary (CSV)",
-            data=pd.DataFrame(ms_summary)[disp_cols].to_csv(index=False),
-            file_name=f"benchmark_{scenario.lower().replace(' ', '_')}.csv",
-            mime="text/csv",
-        )
-
-with tab3:
-    sc_col1, sc_col2 = st.columns([1.4, 2.6])
-    with sc_col1:
-        scale_preset = st.selectbox(
-            "Clos Fabric Scale Preset",
-            list(FABRIC_PRESETS.keys()),
-            index=2,
-            format_func=lambda k: FABRIC_PRESETS[k].name,
-        )
-    n_nodes, n_edges, n_hosts, svd_bench_rows = cached_scale_svd_study(
-        scale_preset, scenario
-    )
-    with sc_col2:
-        st.markdown(
-            f"**Fabric Scale:** `{n_nodes}` Switches/Hosts · `{n_edges}` Directed 100GbE Links · "
-            f"**OD Traffic Matrix:** `{n_hosts} × {n_hosts} = {n_hosts * n_hosts:,}` flows/step"
-        )
-    st.dataframe(pd.DataFrame(svd_bench_rows), use_container_width=True, hide_index=True)
-
-    c1, c2 = st.columns([1.15, 1.0])
-    with c1:
-        sv = svd_full["singular_values"][:12]
-        cum_e = svd_full["cumulative_energy"][:12]
-        fig_svd = go.Figure()
-        fig_svd.add_trace(
-            go.Bar(
-                name="Singular Value (σ)",
-                x=[f"σ{i+1}" for i in range(len(sv))],
-                y=sv,
-                marker_color="#22d3ee",
-            )
-        )
-        fig_svd.add_trace(
-            go.Scatter(
-                name="Cumulative Energy (%)",
-                x=[f"σ{i+1}" for i in range(len(sv))],
-                y=cum_e,
-                yaxis="y2",
-                mode="lines+markers",
-                line=dict(color="#fbbf24", width=2.5),
-            )
-        )
-        fig_svd.update_layout(
-            title=f"Traffic Matrix SVD Spectrum (Rank-{svd_rank}: {svd_full['top_k_energy_pct']:.1f}% Energy)",
-            paper_bgcolor="#060c1d",
-            plot_bgcolor="#091229",
-            font=dict(color="#e2e8f0"),
-            height=290,
-            margin=dict(l=20, r=35, t=42, b=20),
-            yaxis=dict(title="σ"),
-            yaxis2=dict(
-                title="Energy %",
-                overlaying="y",
-                side="right",
-                range=[0, 105],
-                showgrid=False,
-            ),
-            legend=dict(orientation="h", y=1.18),
-        )
-        st.plotly_chart(fig_svd, use_container_width=True)
-
-    start_i = 0 if payload["num_steps"] <= 35 else 14
-    with c2:
-        f_sp = [f["fiedler"] for f in payload["timelines"]["Shortest-Path"][start_i:]]
-        f_ecmp = [f["fiedler"] for f in payload["timelines"]["ECMP (5-Tuple Hash)"][start_i:]]
-        f_pr = [
-            f["fiedler"]
-            for f in payload["timelines"]["Predictive + Spectral (Proposed)"][start_i:]
-        ]
-        fig_f = go.Figure()
-        fig_f.add_trace(go.Scatter(y=f_sp, name="Shortest-Path λ₂", line=dict(color="#ff5a5f", width=1.8)))
-        fig_f.add_trace(go.Scatter(y=f_ecmp, name="ECMP Hash λ₂", line=dict(color="#fbbf24", width=1.8)))
-        fig_f.add_trace(
-            go.Scatter(
-                y=f_pr,
-                name="Predictive + Spectral λ₂",
-                line=dict(color="#34d399", width=2.4),
-            )
-        )
-        fig_f.update_layout(
-            title="Algebraic Connectivity (Fiedler λ₂) Over Time",
-            paper_bgcolor="#060c1d",
-            plot_bgcolor="#091229",
-            font=dict(color="#e2e8f0"),
-            height=290,
-            margin=dict(l=20, r=20, t=42, b=20),
-            legend=dict(orientation="h", y=1.18),
-        )
-        st.plotly_chart(fig_f, use_container_width=True)
-
-with tab4:
-    st.markdown(
-        "**Exportable OpenFlow 1.3 / Ryu `OFPGT_SELECT` Weighted-ECMP (WCMP) Group Table Rules**"
-    )
-    of_policy = st.selectbox(
-        "Select Policy Ruleset to Export",
-        ALL_STRATEGIES,
-        index=len(ALL_STRATEGIES) - 1,
-    )
+    st.markdown("**OpenFlow 1.3 `OFPGT_SELECT` WCMP Group Table Export**")
+    of_policy = st.selectbox("Policy Ruleset", ALL_STRATEGIES, index=len(ALL_STRATEGIES) - 1)
     rules_obj = openflow_rules_map.get(of_policy, {})
     rules_json = json.dumps(rules_obj, indent=2)
-
-    wcmp_rows = [
-        {
-            "Leaf Switch": g["switch"],
-            "DPID": g["dpid"],
-            "SPN-0 Weight (%)": g["buckets"][0]["weight"] if len(g["buckets"]) > 0 else 0,
-            "SPN-1 Weight (%)": g["buckets"][1]["weight"] if len(g["buckets"]) > 1 else 0,
-        }
-        for g in rules_obj.get("wcmp_groups", [])
-    ]
-    if wcmp_rows:
-        st.dataframe(pd.DataFrame(wcmp_rows), use_container_width=True, hide_index=True)
-
     st.download_button(
-        label=f"⬇️ Download OpenFlow WCMP Group Table ({of_policy}.json)",
+        label=f"⬇️ Download OpenFlow WCMP JSON ({of_policy})",
         data=rules_json,
         file_name=f"openflow_wcmp_{of_policy.lower().replace(' ', '_').replace('(', '').replace(')', '')}.json",
         mime="application/json",

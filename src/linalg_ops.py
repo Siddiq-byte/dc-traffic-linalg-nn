@@ -104,6 +104,29 @@ def analyze_traffic_svd(
     }
 
 
+def decompose_traffic_lowrank_sparse(
+    traffic_matrix_2d: np.ndarray, rank: int = 3
+) -> dict:
+    """
+    Decompose traffic matrix T = L_k + R_k into:
+      - L_k: low-rank predictable diurnal/spatial structure (rank-k SVD)
+      - R_k: sparse residual capturing sudden Incast / Elephant microbursts
+      - anomaly_scores: per-timestep L2 norm ||R_k[t]||_2
+    """
+    svd = analyze_traffic_svd(traffic_matrix_2d, rank=rank)
+    mat = np.asarray(traffic_matrix_2d, dtype=np.float64)
+    low_rank = np.asarray(svd.get("approx_matrix", mat), dtype=np.float64)
+    residual = mat - low_rank
+    anomaly_scores = np.linalg.norm(residual, axis=1)
+    return {
+        "low_rank": low_rank,
+        "sparse_residual": residual,
+        "anomaly_scores": anomaly_scores,
+        "top_k_energy_pct": svd["top_k_energy_pct"],
+        "recon_rmse": svd["recon_rmse"],
+    }
+
+
 def classify_congestion_states(
     loads: np.ndarray,
     capacities: np.ndarray,
