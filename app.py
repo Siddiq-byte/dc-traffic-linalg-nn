@@ -1,998 +1,802 @@
 import json
-from pathlib import Path
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
-import tensorflow as tf
-import torch
 
-ARTIFACT_MODELS_DIR = Path(__file__).resolve().parent / "artifacts" / "models"
-
-from src.data import is_alibaba_trace_available, run_alibaba_forecast_and_svd
-from src.linalg_ops import (
-    analyze_traffic_svd,
-    classify_congestion_states,
-    compute_laplacian_spectrum,
-    decompose_traffic_lowrank_sparse,
-)
-from src.models import (
-    TrafficGRU,
-    TrafficMLP,
-    benchmark_svd_compression,
-    calibrate_congestion_threshold,
-    evaluate_predictions,
-    make_window_dataset,
-    train_model,
-)
-from src.routing import (
-    ALL_STRATEGIES,
-    generate_openflow_wcmp_rules,
-    route_od_with_strategy,
-    run_multiseed_benchmark,
+from src.routing import ALL_STRATEGIES, run_multiseed_benchmark
+from src.sim_engine import (
+    compute_contextual_math,
+    export_openflow_rules,
+    init_experiment_state,
+    inject_explicit_capacity_reduction,
+    inject_link_failure,
+    inject_silent_degradation,
+    restore_link,
+    restore_silent_degradation,
+    step_experiment,
 )
 from src.sim_frontend import build_simulation_html
-from src.topology import (
-    FABRIC_PRESETS,
-    apply_scenario_impairments,
-    build_dc_fabric,
-    generate_od_traffic_matrix,
-    od_matrix_to_edge_loads,
-    precompute_shortest_paths,
+from src.topology import FABRIC_PRESETS
+from src.ui_integration import (
+    extract_observable_link_telemetry,
+    get_sdn_validation_status,
+    load_phase4_research_results,
+    run_flow_level_experiment,
 )
 
 st.set_page_config(
-    page_title="AI-Powered Data Centre Traffic & Spectral SDN Controller",
+    page_title="AI-Powered Data Centre Traffic Prediction & Network Optimisation",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
+# Light Professional Engineering Visual System
 st.markdown(
     """
     <style>
-        .stApp { background-color: #040814; color: #e2e8f0; }
-        [data-testid="stSidebar"] { background-color: #091024; border-right: 1px solid #1b2c52; }
-        .block-container { padding-top: 0.9rem; padding-bottom: 1.5rem; max-width: 1480px; }
-        [data-testid="stMetricValue"] { font-size: 1.35rem !important; white-space: nowrap !important; overflow: visible !important; text-overflow: clip !important; }
-        [data-testid="stMetricLabel"] { white-space: nowrap !important; }
+        .stApp { background-color: #F8FAFC; color: #0F172A; }
+        .block-container { padding-top: 1.0rem; padding-bottom: 2.0rem; max-width: 1440px; }
+        h1, h2, h3, h4 { color: #0F172A !important; font-family: 'Inter', 'Segoe UI', sans-serif; }
+        p, li, label, span { color: #1E293B; }
+        code {
+            background-color: #E2E8F0 !important;
+            color: #0F172A !important;
+            padding: 1px 6px !important;
+            border-radius: 4px !important;
+            font-weight: 600 !important;
+        }
+        [data-testid="stMetric"] {
+            background-color: #FFFFFF;
+            border: 1px solid #CBD5E1;
+            border-radius: 8px;
+            padding: 10px 12px;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+        }
+        [data-testid="stMetricLabel"] { color: #475569 !important; font-weight: 600 !important; white-space: nowrap !important; }
+        [data-testid="stMetricValue"] { color: #0F172A !important; font-size: 1.25rem !important; white-space: nowrap !important; overflow: visible !important; }
+        .stButton > button[kind="primary"] {
+            background-color: #1D4ED8 !important;
+            color: #FFFFFF !important;
+            border: 1px solid #1D4ED8 !important;
+            font-weight: 600 !important;
+        }
+        .stButton > button[kind="secondary"], .stButton > button:not([kind="primary"]) {
+            background-color: #FFFFFF !important;
+            color: #0F172A !important;
+            border: 1px solid #CBD5E1 !important;
+            font-weight: 600 !important;
+        }
+        .stButton > button:disabled {
+            background-color: #F1F5F9 !important;
+            color: #94A3B8 !important;
+            border-color: #E2E8F0 !important;
+        }
+        [data-baseweb="select"] > div, [data-baseweb="input"] > div {
+            background-color: #FFFFFF !important;
+            color: #0F172A !important;
+            border-color: #CBD5E1 !important;
+        }
+        [data-baseweb="select"] span, [data-baseweb="select"] input {
+            color: #0F172A !important;
+        }
+        .section-card {
+            background: #FFFFFF;
+            border: 1px solid #CBD5E1;
+            border-radius: 10px;
+            padding: 14px 16px;
+            margin-bottom: 12px;
+            box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+        }
+        .provenance-bar {
+            background: #EFF6FF;
+            border-left: 4px solid #1D4ED8;
+            border-radius: 6px;
+            padding: 8px 12px;
+            font-size: 0.88rem;
+            color: #1E3A8A;
+            margin-bottom: 10px;
+        }
+        .decision-box {
+            background: #F1F5F9;
+            border: 1px solid #CBD5E1;
+            border-left: 4px solid #15803D;
+            border-radius: 8px;
+            padding: 12px 14px;
+            font-size: 0.9rem;
+        }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-with st.sidebar:
-    st.markdown("### Controller & Training Settings")
-    alpha = st.slider("α (Predicted Util Weight)", 0.10, 1.00, 0.55, 0.05)
-    beta = st.slider("β (Queue Delay Weight)", 0.05, 0.80, 0.30, 0.05)
-    gamma = st.slider("γ (Spectral Balance Weight)", 0.00, 0.60, 0.20, 0.05)
-    epochs = st.slider("Forecaster Training Epochs", 10, 30, 18, 2)
+PLOT_LAYOUT = dict(
+    template="plotly_white",
+    paper_bgcolor="#FFFFFF",
+    plot_bgcolor="#FFFFFF",
+    font=dict(color="#0F172A", family="Inter, Segoe UI, sans-serif", size=12),
+    margin=dict(l=45, r=20, t=42, b=36),
+    hovermode="x unified",
+)
 
-# Top Quick Controls (Unified Mode & Fabric Scale)
-c_ds, c_fs, c_sc, c_rk = st.columns([1.6, 1.3, 1.3, 1.0])
-with c_ds:
-    dataset_mode = st.selectbox(
-        "Dataset Source",
-        [
-            "Synthetic Clos Fabric",
-            "Alibaba Cluster Trace GPU v2026 (Real Rx/Tx)",
-        ],
-        index=0,
+
+def _empty_chart(title: str, y_label: str) -> go.Figure:
+    fig = go.Figure()
+    fig.add_annotation(
+        text="Click 'Run Experiment' to generate simulation & model telemetry",
+        xref="paper",
+        yref="paper",
+        x=0.5,
+        y=0.5,
+        showarrow=False,
+        font=dict(color="#64748B", size=12),
     )
-is_ali_mode = dataset_mode == "Alibaba Cluster Trace GPU v2026 (Real Rx/Tx)"
-with c_fs:
-    fabric_scale = st.selectbox(
-        "Fabric Topology Scale",
-        ["Pod-8H (14 Nodes · 100G)", "Cluster-32H (44 Nodes · 400G)"],
-        index=0,
-        disabled=is_ali_mode,
-    )
-with c_sc:
-    scenario = st.selectbox(
-        "Traffic Workload Scenario",
-        ["Link Failure", "Bursty", "Incast", "Hotspot", "Uniform"],
-        index=0,
-        disabled=is_ali_mode,
-    )
-with c_rk:
-    svd_rank = st.slider("Traffic Matrix SVD Rank-k", 1, 5, 3, 1)
-
-fabric_preset = "Cluster-32H" if ("Cluster-32H" in fabric_scale and not is_ali_mode) else "Pod-8H"
-forecaster = "TCN-GRU-MHA (.keras)" if fabric_preset == "Pod-8H" else "GRU (Live)"
+    fig.update_layout(title=title, yaxis_title=y_label, xaxis_title="Simulation Timestep", height=270, **PLOT_LAYOUT)
+    return fig
 
 
-def _pack_frame_for_canvas(
-    G,
-    edges: list,
-    res: dict,
-    od_matrix: np.ndarray,
-    pred_loads: np.ndarray,
-    offered_ecmp_peak: float,
-    alpha_w: float,
-    beta_w: float,
-    gamma_w: float,
-    degraded_keys: list[str],
-) -> dict:
-    """Serialize one real Python routing step into 60 FPS canvas telemetry."""
-    loads = res["loads"]
-    spine_edge_indices = {"SPN-0": [], "SPN-1": []}
-    spine_load_sum = {"SPN-0": 0.0, "SPN-1": 0.0}
-    spine_cap_sum = {"SPN-0": 0.0, "SPN-1": 0.0}
-
-    for idx, (u, v, d) in enumerate(edges):
-        for node in (u, v):
-            if node in spine_edge_indices:
-                spine_edge_indices[node].append(idx)
-                spine_load_sum[node] += float(pred_loads[idx])
-                spine_cap_sum[node] += max(float(d["capacity"]), 1.0)
-
-    spine_util = {
-        s: spine_load_sum[s] / max(spine_cap_sum[s], 1.0) for s in spine_load_sum
-    }
-    max_spn_u = max(max(spine_util.values(), default=1.0), 1e-3)
-
-    spn_terms = {}
-    for s_node in ("SPN-0", "SPN-1"):
-        idxs = spine_edge_indices[s_node]
-        if idxs:
-            u_vals = [
-                float(pred_loads[k]) / max(float(edges[k][2]["capacity"]), 1.0)
-                for k in idxs
-            ]
-            u_hat = float(np.mean(u_vals))
-            d_vals = [
-                float(edges[k][2]["base_delay"])
-                / max(1.0 - min(u_vals[m], 0.93), 0.07)
-                for m, k in enumerate(idxs)
-            ]
-            d_est = float(np.mean(d_vals))
-        else:
-            u_hat, d_est = 0.0, 0.08
-        s_rat = spine_util[s_node] / max_spn_u
-        eff_g = gamma_w if "Spectral" in res["strategy"] else 0.0
-        c_val = alpha_w * u_hat + beta_w * d_est + eff_g * s_rat
-        spn_terms[s_node] = (
-            round(u_hat, 3),
-            round(d_est, 3),
-            round(s_rat, 3),
-            round(c_val, 3),
-        )
-
-    cable_util = {}
-    cable_gbps = {}
-    all_spines = sorted([n for n, d_n in G.nodes(data=True) if d_n.get("role") == "spine"])
-    spn_egress = {s_n: 0.0 for s_n in all_spines}
-    for s_req in ("SPN-0", "SPN-1"):
-        spn_egress.setdefault(s_req, 0.0)
-
-    for idx, (u, v, d) in enumerate(edges):
-        ld = float(loads[idx])
-        cap = max(float(d["capacity"]), 1.0)
-        u_rat = ld / cap
-
-        if d["tier"] == "host-leaf":
-            h_node = u if u.startswith("H-") else v
-            t_node = v if u.startswith("H-") else u
-            key = f"{h_node}|{t_node}"
-        else:
-            t_node = u if u.startswith("TOR-") else v
-            s_node = v if u.startswith("TOR-") else u
-            key = f"{t_node}|{s_node}"
-            if s_node in spn_egress:
-                spn_egress[s_node] += ld * 0.5
-
-        cable_util[key] = max(cable_util.get(key, 0.0), round(u_rat, 3))
-        cable_gbps[key] = max(cable_gbps.get(key, 0.0), round(ld, 1))
-
-    trunk_cap = 400.0
-    for s_node in spn_egress:
-        t_key = f"{s_node}|DC"
-        cable_gbps[t_key] = round(spn_egress[s_node], 1)
-        cable_util[t_key] = round(spn_egress[s_node] / trunk_cap, 3)
-
-    tot_spn = spn_egress["SPN-0"] + spn_egress["SPN-1"]
-    s0_share = (spn_egress["SPN-0"] / tot_spn * 100.0) if tot_spn > 1e-6 else 50.0
-    raw_eigs = res["eigenvalues"]
-    top5_eigs = [
-        round(float(raw_eigs[k]), 3) if k < len(raw_eigs) else 0.0 for k in range(5)
-    ]
-
-    return {
-        "peak_util": round(res["peak_util_pct"], 2),
-        "mean_util": round(res["mean_util_pct"], 2),
-        "p95_delay": round(res["p95_delay_ms"], 3),
-        "fct_ms": round(res["fct_ms"], 3),
-        "drop_rate": round(res["drop_rate_pct"], 2),
-        "throughput": round(res["throughput_gbps"], 1),
-        "fiedler": round(res["fiedler_lambda2"], 4),
-        "eigs": top5_eigs,
-        "total_gbps": round(float(np.sum(od_matrix)), 1),
-        "spn0_u": spn_terms["SPN-0"][0],
-        "spn0_d": spn_terms["SPN-0"][1],
-        "spn0_s": spn_terms["SPN-0"][2],
-        "spn0_cost": spn_terms["SPN-0"][3],
-        "spn1_u": spn_terms["SPN-1"][0],
-        "spn1_d": spn_terms["SPN-1"][1],
-        "spn1_s": spn_terms["SPN-1"][2],
-        "spn1_cost": spn_terms["SPN-1"][3],
-        "spn0_share": round(s0_share, 2),
-        "spn1_share": round(100.0 - s0_share, 2),
-        "offered_peak": round(offered_ecmp_peak, 1),
-        "pred_peak": round(float(np.max(pred_loads)), 1),
-        "active_peak": round(float(np.max(loads)), 1),
-        "cable_util": cable_util,
-        "cable_gbps": cable_gbps,
-        "degraded_keys": degraded_keys,
-    }
-
-
-@st.cache_resource(show_spinner="Loading pretrained .keras TCN-GRU-MHA model...")
-def load_keras_model_cached(model_filename: str):
-    return tf.keras.models.load_model(ARTIFACT_MODELS_DIR / model_filename)
-
-
-@st.cache_data(show_spinner=False)
-def load_clos_keras_meta():
-    return json.loads((ARTIFACT_MODELS_DIR / "clos_metadata.json").read_text(encoding="utf-8"))
-
-
-@st.cache_data(show_spinner=False)
-def load_alibaba_precomputed():
-    rep = json.loads((ARTIFACT_MODELS_DIR / "alibaba_report.json").read_text(encoding="utf-8"))
-    npz = np.load(ARTIFACT_MODELS_DIR / "alibaba_bundle.npz", allow_pickle=False)
-    bundle = {k: npz[k] for k in npz.files}
-    return rep, bundle
-
-
-def _extract_topo_layout(G) -> tuple[list[dict], list[dict]]:
-    """Return data-driven node & bidirectional cable descriptors for 2D/3D canvas rendering."""
-    topo_nodes = [{"id": n, "role": d["role"]} for n, d in G.nodes(data=True)]
-    seen_cables = set()
-    topo_cables = []
-    for u, v, d in G.edges(data=True):
-        if d["tier"] == "host-leaf":
-            h_n = u if u.startswith("H-") else v
-            t_n = v if u.startswith("H-") else u
-            key, n1, n2 = f"{h_n}|{t_n}", h_n, t_n
-        else:
-            t_n = u if u.startswith("TOR-") else v
-            s_n = v if u.startswith("TOR-") else u
-            key, n1, n2 = f"{t_n}|{s_n}", t_n, s_n
-        if key not in seen_cables:
-            seen_cables.add(key)
-            topo_cables.append({"from": n1, "to": n2, "tier": d["tier"], "key": key})
-    return topo_nodes, topo_cables
-
-
-@st.cache_data(show_spinner="Initializing 100GbE/400GbE Clos Fabric & Live Spectral Engine...")
-def build_live_sdn_bundle(
-    scen: str,
-    fc_name: str,
-    alpha_w: float,
-    beta_w: float,
-    gamma_w: float,
-    rank_k: int,
-    n_epochs: int,
-    fabric_preset: str = "Pod-8H",
-):
-    G, hosts = build_dc_fabric(preset=fabric_preset)
-    degraded_keys = apply_scenario_impairments(G, scen)
-    p_cache = precompute_shortest_paths(G, hosts)
-
-    T = generate_od_traffic_matrix(hosts, scenario=scen, timesteps=220, seed=42)
-    obs_series = np.stack(
-        [
-            od_matrix_to_edge_loads(G, hosts, T[t], path_mode="ecmp_hash", path_cache=p_cache)
-            for t in range(len(T))
-        ],
-        axis=0,
-    ).astype(np.float32)
-
-    lookback = 12
-    split_t = max(lookback + 2, int(0.8 * len(obs_series)))
-    scale = max(float(np.max(obs_series[:split_t])), 1.0)
-    X, y = make_window_dataset(obs_series / scale, lookback=lookback, horizon=1)
-    split = max(1, split_t - lookback)
-    cong_thresh = 75.0
-    y_te_gbps = y[split:] * scale
-
-    clos_keras_path = ARTIFACT_MODELS_DIR / "clos_forecaster.keras"
-    if fabric_preset == "Pod-8H" and fc_name == "TCN-GRU-MHA (.keras)" and clos_keras_path.exists():
-        # Zero retraining: load pretrained .keras model directly
-        k_meta = load_clos_keras_meta()
-        k_scale = float(k_meta["global_scale_gbps"])
-        k_model = load_keras_model_cached("clos_forecaster.keras")
-        X_k, _ = make_window_dataset(obs_series / k_scale, lookback=lookback, horizon=1)
-        all_route_preds = np.clip(k_model.predict(X_k, verbose=0) * k_scale, 0.0, None)
-        gru_te = all_route_preds[split:]
-        mlp_te = gru_te
-        gru_eval = evaluate_predictions(y_te_gbps, gru_te, congestion_threshold=cong_thresh, pred_threshold=cong_thresh, med_threshold=55.0)
-        mlp_eval = gru_eval
-        gru_ms = 0.0
-        mlp_ms = 0.0
-    else:
-        # Optional live PyTorch fallback when user explicitly picks GRU (Live) or MLP (Live)
-        mlp_cls = train_model(
-            TrafficMLP(lookback, obs_series.shape[1]),
-            X[:split], y[:split], epochs=n_epochs, use_peak_loss=True, high_norm_thresh=cong_thresh / scale,
-        )
-        gru_cls = train_model(
-            TrafficGRU(obs_series.shape[1]),
-            X[:split], y[:split], epochs=n_epochs, use_peak_loss=True, high_norm_thresh=cong_thresh / scale,
-        )
-        route_model_res = train_model(
-            TrafficGRU(obs_series.shape[1]) if "GRU" in fc_name else TrafficMLP(lookback, obs_series.shape[1]),
-            X[:split], y[:split], epochs=n_epochs, use_peak_loss=False,
-        )
-        with torch.no_grad():
-            all_route_preds = route_model_res["model"](torch.from_numpy(X)).numpy() * scale
-            mlp_tr = mlp_cls["model"](torch.from_numpy(X[:split])).numpy() * scale
-            gru_tr = gru_cls["model"](torch.from_numpy(X[:split])).numpy() * scale
-            mlp_te = mlp_cls["model"](torch.from_numpy(X[split:])).numpy() * scale
-            gru_te = gru_cls["model"](torch.from_numpy(X[split:])).numpy() * scale
-
-        y_tr_gbps = y[:split] * scale
-        tau_mlp = calibrate_congestion_threshold(y_tr_gbps, mlp_tr, cong_thresh)
-        tau_gru = calibrate_congestion_threshold(y_tr_gbps, gru_tr, cong_thresh)
-        mlp_eval = evaluate_predictions(y_te_gbps, mlp_te, congestion_threshold=cong_thresh, pred_threshold=tau_mlp, med_threshold=55.0)
-        gru_eval = evaluate_predictions(y_te_gbps, gru_te, congestion_threshold=cong_thresh, pred_threshold=tau_gru, med_threshold=55.0)
-        gru_ms = gru_cls["train_ms"]
-        mlp_ms = mlp_cls["train_ms"]
-
-    pred_timeline = obs_series.copy()
-    pred_timeline[lookback : lookback + len(all_route_preds)] = np.clip(all_route_preds, 0.0, None)
-
-    # Sliding-window SVD for live Card 3
-    T_flat = T.reshape(T.shape[0], -1)
-    svd_timeline = []
-    max_svd_val = 10.0
-    for t in range(len(T)):
-        w_s = max(0, t - 17)
-        w_e = max(w_s + 2, t + 1)
-        s_step = analyze_traffic_svd(T_flat[w_s:w_e], rank=rank_k)
-        sv5 = [
-            round(float(s_step["singular_values"][k]), 2)
-            if k < len(s_step["singular_values"])
-            else 0.0
-            for k in range(5)
-        ]
-        max_svd_val = max(max_svd_val, sv5[0])
-        svd_timeline.append(
-            {
-                "sv": sv5,
-                "energy_pct": round(float(s_step["top_k_energy_pct"]), 2),
-                "rmse": round(float(s_step["recon_rmse"]), 3),
-            }
-        )
-
-    edges = list(G.edges(data=True))
-    timelines = {name: [] for name in ALL_STRATEGIES}
-    max_peak_gbps = 135.0
-    sample_openflow_rules = {}
-
-    for t in range(len(T)):
-        lagged_l = obs_series[max(0, t - 1)]
-        pred_l = pred_timeline[t]
-        offered_peak = float(np.max(obs_series[t]))
-        for s_name in ALL_STRATEGIES:
-            res = route_od_with_strategy(
-                G,
-                hosts,
-                T[t],
-                strategy=s_name,
-                lagged_loads=lagged_l,
-                predicted_loads=pred_l,
-                alpha=alpha_w,
-                beta=beta_w,
-                gamma=gamma_w,
-                path_cache=p_cache,
-                compute_spectrum=True,
-            )
-            packed = _pack_frame_for_canvas(
-                G,
-                edges,
-                res,
-                T[t],
-                pred_l,
-                offered_peak,
-                alpha_w,
-                beta_w,
-                gamma_w,
-                degraded_keys,
-            )
-            max_peak_gbps = max(
-                max_peak_gbps, packed["offered_peak"], packed["pred_peak"], packed["active_peak"]
-            )
-            timelines[s_name].append(packed)
-
-            if t == 65:
-                sample_openflow_rules[s_name] = generate_openflow_wcmp_rules(
-                    G, res["edge_costs"], s_name
-                )
-
-    svd_full = analyze_traffic_svd(T_flat, rank=rank_k)
-
-    # Snapshot Graph Laplacian (A, D, L, v2) at peak burst step t=65 under Proposed routing
-    G_snap = G.copy()
-    snap_res = route_od_with_strategy(
-        G_snap,
-        hosts,
-        T[65],
-        strategy="Predictive + Spectral (Proposed)",
-        lagged_loads=obs_series[64],
-        predicted_loads=pred_timeline[65],
-        alpha=alpha_w,
-        beta=beta_w,
-        gamma=gamma_w,
-        path_cache=p_cache,
-        compute_spectrum=True,
-    )
-    for idx_e, (_, _, d_e) in enumerate(G_snap.edges(data=True)):
-        cap_e = max(float(d_e["capacity"]), 1e-6)
-        d_e["residual_weight"] = max((cap_e - float(snap_res["loads"][idx_e])) / cap_e, 0.04)
-    laplacian_snap = compute_laplacian_spectrum(G_snap, weight_attr="residual_weight")
-
-    extras = {
-        "T_flat": T_flat,
-        "obs_series": obs_series,
-        "pred_timeline": pred_timeline,
-        "y_te_peak": np.max(y_te_gbps, axis=1).tolist(),
-        "gru_te_peak": np.max(gru_te, axis=1).tolist(),
-        "mlp_te_peak": np.max(mlp_te, axis=1).tolist(),
-        "edge_labels": [f"{u}→{v}" for u, v, _ in edges],
-        "edge_caps": [float(d["capacity"]) for _, _, d in edges],
-        "snap_loads": snap_res["loads"].tolist(),
-        "snap_pred": pred_timeline[65].tolist(),
-        "laplacian_snap": laplacian_snap,
-    }
-
-    topo_nodes, topo_cables = _extract_topo_layout(G)
-    payload = {
-        "scenario": scen,
-        "fabric_preset": fabric_preset,
-        "forecaster": fc_name,
-        "alpha": alpha_w,
-        "beta": beta_w,
-        "gamma": gamma_w,
-        "svd_rank": rank_k,
-        "link_cap_gbps": 100.0,
-        "num_steps": len(T),
-        "start_step": 45 if scen != "Incast" else 44,
-        "max_peak_gbps": round(max_peak_gbps * 1.08, 1),
-        "max_svd_val": round(max_svd_val * 1.12, 1),
-        "strategy_names": ALL_STRATEGIES,
-        "default_strategy": "Predictive + Spectral (Proposed)",
-        "timelines": timelines,
-        "svd_timeline": svd_timeline,
-        "topo_nodes": topo_nodes,
-        "topo_cables": topo_cables,
-        "fiedler_vec": {
-            n: round(float(v), 4)
-            for n, v in zip(laplacian_snap["node_order"], laplacian_snap["fiedler_vector"])
-        },
-    }
-    return (
-        payload,
-        mlp_eval,
-        gru_eval,
-        mlp_ms,
-        gru_ms,
-        svd_full,
-        sample_openflow_rules,
-        extras,
-    )
-
-
-@st.cache_data(show_spinner="Running 5-Seed Statistical Benchmark & 2×2 Ablation Study...")
-def cached_multiseed_study(scen: str, alpha_w: float, beta_w: float, gamma_w: float, preset_key: str = "Pod-8H"):
+@st.cache_data(show_spinner="Running 5-Seed Statistical Benchmark & 2×2 Ablation...")
+def _cached_research_benchmark(scen: str, preset_key: str, a: float, b: float, g: float):
     return run_multiseed_benchmark(
-        scenario=scen,
+        scenario="Uniform" if scen == "Normal" else scen,
         seeds=(42, 101, 202, 303, 404),
-        timesteps=160,
+        timesteps=140,
         lookback=10,
-        epochs=18,
-        alpha=alpha_w,
-        beta=beta_w,
-        gamma=gamma_w,
+        epochs=14,
+        alpha=a,
+        beta=b,
+        gamma=g,
         preset=preset_key,
     )
 
 
-@st.cache_data(show_spinner="Running Hyperscale Clos SVD Compression Benchmark...")
-def cached_scale_svd_study(preset_key: str, scen: str):
-    G_sc, h_sc = build_dc_fabric(preset=preset_key)
-    T_sc = generate_od_traffic_matrix(h_sc, scenario=scen, timesteps=96, seed=42)
-    ranks = (2, 4, 8) if len(h_sc) >= 32 else (2, 3, 5)
-    rows = benchmark_svd_compression(T_sc, ranks=ranks, lookback=8, epochs=10, seed=42)
-    return G_sc.number_of_nodes(), G_sc.number_of_edges(), len(h_sc), rows
+# ---------------------------------------------------------------------------
+# 1. PROJECT IDENTITY & COMPACT EXPERIMENT CONFIGURATION
+# ---------------------------------------------------------------------------
+st.markdown("### AI-Powered Data Centre Traffic Prediction, Congestion Detection and Network Optimisation")
 
-
-@st.cache_data(show_spinner="Loading & Preprocessing Alibaba Cluster Trace GPU v2026 (5.39M rows)...")
-def cached_alibaba_study(aggregation: str, n_epochs: int, rank_k: int):
-    return run_alibaba_forecast_and_svd(
-        aggregation=aggregation,
-        top_k_entities=15,
-        lookback=12,
-        epochs=n_epochs,
-        svd_rank=rank_k,
-        seed=42,
-    )
-
-
-@st.cache_data(show_spinner="Initializing Alibaba GPU v2026 Real-Trace Fabric & .keras Engine...")
-def build_alibaba_sdn_bundle(alpha_w: float, beta_w: float, gamma_w: float, rank_k: int):
-    """
-    Build the full 60 FPS SDN Canvas + Linear Algebra + Routing + Evaluation bundle
-    directly from the pretrained alibaba_forecaster.keras & alibaba_bundle.npz (zero retraining).
-    """
-    rep, bundle = load_alibaba_precomputed()
-    ali_model = load_keras_model_cached("alibaba_forecaster.keras")
-
-    G, hosts = build_dc_fabric(preset="Pod-8H")
-    p_cache = precompute_shortest_paths(G, hosts)
-
-    # Pick 8 active servers from the held-out Alibaba test split
-    servers_u = sorted(set(bundle["meta_servers"].tolist()))
-    srv_means = []
-    for s_id in servers_u:
-        m = bundle["meta_servers"] == s_id
-        srv_means.append((float(np.mean(bundle["y_test"][m][:, 0, :])), s_id))
-    srv_means.sort(reverse=True)
-    top8 = [s for _, s in srv_means[:8]]
-
-    # Build aligned real-trace (T_steps, 8, 8) host-demand tensor (scaled to 100GbE fabric)
-    min_len = min(int(np.sum(bundle["meta_servers"] == s)) for s in top8)
-    n_steps = max(20, min_len)
-    real_host_rx = np.zeros((n_steps, 8), dtype=np.float32)
-    real_host_tx = np.zeros((n_steps, 8), dtype=np.float32)
-    pred_host_rx = np.zeros((n_steps, 8), dtype=np.float32)
-    pred_host_tx = np.zeros((n_steps, 8), dtype=np.float32)
-
-    for h_i, s_id in enumerate(top8):
-        m = bundle["meta_servers"] == s_id
-        Xs = ((bundle["X_test"][m][:n_steps] - bundle["scaler_mean"]) / bundle["scaler_std"]).astype(np.float32)
-        ys = bundle["y_test"][m][:n_steps, 0, :]  # (n_steps, 2) in GiB/s
-        ps = np.clip(np.expm1(np.clip(ali_model.predict(Xs, verbose=0), -2.0, 10.0)), 0.0, None)[:, 0, :]
-        # Convert GiB/s -> Gbps (8.5899) and normalise peak onto 100GbE fabric scale
-        real_host_tx[:, h_i] = ys[:, 0] * 8.589934592
-        real_host_rx[:, h_i] = ys[:, 1] * 8.589934592
-        pred_host_tx[:, h_i] = ps[:, 0] * 8.589934592
-        pred_host_rx[:, h_i] = ps[:, 1] * 8.589934592
-
-    # Scale so fleet peak fits realistically into 100GbE Clos stress regime (~85-115 Gbps peak)
-    peak_raw = max(float(np.max(real_host_tx + real_host_rx)), 1.0)
-    fab_scale = 88.0 / peak_raw
-
-    T = np.zeros((n_steps, 8, 8), dtype=np.float32)
-    T_pred = np.zeros((n_steps, 8, 8), dtype=np.float32)
-    for t in range(n_steps):
-        for i in range(8):
-            w_dst = real_host_rx[t] + 1e-3
-            w_dst = w_dst / np.sum(w_dst)
-            T[t, i, :] = (real_host_tx[t, i] * fab_scale) * w_dst
-            T[t, i, i] = 0.0
-
-            w_pdst = pred_host_rx[t] + 1e-3
-            w_pdst = w_pdst / np.sum(w_pdst)
-            T_pred[t, i, :] = (pred_host_tx[t, i] * fab_scale) * w_pdst
-            T_pred[t, i, i] = 0.0
-
-    obs_series = np.stack(
-        [od_matrix_to_edge_loads(G, hosts, T[t], path_mode="ecmp_hash", path_cache=p_cache) for t in range(n_steps)],
-        axis=0,
-    ).astype(np.float32)
-    pred_timeline = np.stack(
-        [od_matrix_to_edge_loads(G, hosts, T_pred[t], path_mode="ecmp_hash", path_cache=p_cache) for t in range(n_steps)],
-        axis=0,
-    ).astype(np.float32)
-
-    edges = list(G.edges(data=True))
-    timelines = {name: [] for name in ALL_STRATEGIES}
-    max_peak_gbps = 110.0
-    sample_openflow_rules = {}
-    snap_idx = min(n_steps - 1, n_steps // 2)
-
-    for t in range(n_steps):
-        lagged_l = obs_series[max(0, t - 1)]
-        pred_l = pred_timeline[t]
-        offered_peak = float(np.max(obs_series[t]))
-        for s_name in ALL_STRATEGIES:
-            res = route_od_with_strategy(
-                G, hosts, T[t], strategy=s_name,
-                lagged_loads=lagged_l, predicted_loads=pred_l,
-                alpha=alpha_w, beta=beta_w, gamma=gamma_w,
-                path_cache=p_cache, compute_spectrum=True,
-            )
-            packed = _pack_frame_for_canvas(
-                G, edges, res, T[t], pred_l, offered_peak,
-                alpha_w, beta_w, gamma_w, [],
-            )
-            max_peak_gbps = max(max_peak_gbps, packed["offered_peak"], packed["pred_peak"], packed["active_peak"])
-            timelines[s_name].append(packed)
-            if t == snap_idx:
-                sample_openflow_rules[s_name] = generate_openflow_wcmp_rules(G, res["edge_costs"], s_name)
-
-    # Real Alibaba cluster matrix SVD
-    svd_full = analyze_traffic_svd(bundle["cluster_matrix_orig"], rank=rank_k)
-    svd_timeline = [
-        {
-            "sv": [round(float(svd_full["singular_values"][k]), 2) if k < len(svd_full["singular_values"]) else 0.0 for k in range(5)],
-            "energy_pct": round(float(svd_full["top_k_energy_pct"]), 2),
-            "rmse": round(float(svd_full["recon_rmse"]), 3),
-        }
-        for _ in range(n_steps)
-    ]
-
-    G_snap = G.copy()
-    snap_res = route_od_with_strategy(
-        G_snap, hosts, T[snap_idx], strategy="Predictive + Spectral (Proposed)",
-        lagged_loads=obs_series[max(0, snap_idx - 1)], predicted_loads=pred_timeline[snap_idx],
-        alpha=alpha_w, beta=beta_w, gamma=gamma_w, path_cache=p_cache, compute_spectrum=True,
-    )
-    for idx_e, (_, _, d_e) in enumerate(G_snap.edges(data=True)):
-        cap_e = max(float(d_e["capacity"]), 1e-6)
-        d_e["residual_weight"] = max((cap_e - float(snap_res["loads"][idx_e])) / cap_e, 0.04)
-    laplacian_snap = compute_laplacian_spectrum(G_snap, weight_attr="residual_weight")
-
-    ali_eval = {
-        "mae": round(rep["test_metrics_gibps"]["h1_rx"]["mae"] * 8.5899, 2),
-        "rmse": round(rep["test_metrics_gibps"]["h1_rx"]["rmse"] * 8.5899, 2),
-        "mape": rep["test_metrics_gibps"]["h1_rx"]["mape_masked_pct"],
-        "precision": round(rep["classification_report"]["High"]["precision"], 2),
-        "recall": round(rep["classification_report"]["High"]["recall"], 2),
-        "f1": round(rep["classification_report"]["High"]["f1-score"], 2),
-        "macro_f1_3class": round(rep["classification_report"]["macro avg"]["f1-score"], 2),
-        "tp": rep["confusion_matrix"][2][2],
-        "fp": rep["confusion_matrix"][0][2] + rep["confusion_matrix"][1][2],
-        "fn": rep["confusion_matrix"][2][0] + rep["confusion_matrix"][2][1],
-        "tn": rep["confusion_matrix"][0][0],
-    }
-
-    extras = {
-        "T_flat": bundle["cluster_matrix_orig"],
-        "obs_series": obs_series,
-        "pred_timeline": pred_timeline,
-        "y_te_peak": np.max(obs_series, axis=1).tolist(),
-        "gru_te_peak": np.max(pred_timeline, axis=1).tolist(),
-        "mlp_te_peak": np.max(pred_timeline, axis=1).tolist(),
-        "edge_labels": [f"{u}→{v}" for u, v, _ in edges],
-        "edge_caps": [float(d["capacity"]) for _, _, d in edges],
-        "snap_loads": snap_res["loads"].tolist(),
-        "snap_pred": pred_timeline[snap_idx].tolist(),
-        "laplacian_snap": laplacian_snap,
-        "ali_report": rep,
-        "ali_bundle": bundle,
-        "snap_idx": snap_idx,
-    }
-    topo_nodes, topo_cables = _extract_topo_layout(G)
-    payload = {
-        "scenario": "Alibaba GPU v2026",
-        "fabric_preset": "Pod-8H",
-        "forecaster": "TCN-GRU-MHA (.keras)",
-        "alpha": alpha_w,
-        "beta": beta_w,
-        "gamma": gamma_w,
-        "svd_rank": rank_k,
-        "link_cap_gbps": 100.0,
-        "num_steps": n_steps,
-        "start_step": 0,
-        "max_peak_gbps": round(max_peak_gbps * 1.08, 1),
-        "max_svd_val": round(float(svd_full["singular_values"][0]) * 1.12, 1),
-        "strategy_names": ALL_STRATEGIES,
-        "default_strategy": "Predictive + Spectral (Proposed)",
-        "timelines": timelines,
-        "svd_timeline": svd_timeline,
-        "topo_nodes": topo_nodes,
-        "topo_cables": topo_cables,
-        "fiedler_vec": {
-            n: round(float(v), 4)
-            for n, v in zip(laplacian_snap["node_order"], laplacian_snap["fiedler_vector"])
-        },
-    }
-    return payload, ali_eval, ali_eval, 0.0, 0.0, svd_full, sample_openflow_rules, extras
-
-
-if dataset_mode == "Alibaba Cluster Trace GPU v2026 (Real Rx/Tx)":
-    ali_keras_path = ARTIFACT_MODELS_DIR / "alibaba_forecaster.keras"
-    if not ali_keras_path.exists():
-        st.warning("Pretrained `alibaba_forecaster.keras` not found. Run `python train_offline.py` once to generate it.")
-        st.stop()
-
-    (
-        payload,
-        mlp_eval,
-        gru_eval,
-        mlp_ms,
-        gru_ms,
-        svd_full,
-        openflow_rules_map,
-        extras,
-    ) = build_alibaba_sdn_bundle(alpha, beta, gamma, svd_rank)
-    rep = extras["ali_report"]
-    bundle = extras["ali_bundle"]
-
-    m1, m2, m3, m4, m5, m6 = st.columns(6)
-    m1.metric("Model (.keras)", "TCN-GRU-MHA")
-    m2.metric("Parameters", f"{rep['params']:,}")
-    m3.metric("H=1 RX MAE", f"{rep['test_metrics_gibps']['h1_rx']['mae']:.4f} GiB/s")
-    m4.metric("H=1 RX R²", f"{rep['test_metrics_gibps']['h1_rx']['r2']:.4f}")
-    m5.metric("H=1 TX MAE", f"{rep['test_metrics_gibps']['h1_tx']['mae']:.4f} GiB/s")
-    m6.metric("Congestion Acc", f"{rep['classification_report']['accuracy']*100:.1f}%")
-else:
-    st.caption(f"🧪 **SYNTHETIC DATA MODE** — `{fabric_preset}` 100GbE/400GbE Leaf-Spine Clos Fabric Simulation (Mice + Pareto Elephant OD Tensor)")
-    (
-        payload,
-        mlp_eval,
-        gru_eval,
-        mlp_ms,
-        gru_ms,
-        svd_full,
-        openflow_rules_map,
-        extras,
-    ) = build_live_sdn_bundle(scenario, forecaster, alpha, beta, gamma, svd_rank, epochs, fabric_preset)
-
-# 1. Live 60 FPS Interactive 100G/400G SDN Fabric Schematic
-components.html(build_simulation_html(payload), height=855, scrolling=False)
-
-st.divider()
-st.subheader("1. 5-Seed Statistical Routing Benchmark & 2×2 Ablation (Lag τ = 2)")
-ms_summary, ms_ablation = cached_multiseed_study(scenario, alpha, beta, gamma, fabric_preset)
-st.caption(
-    f"Held-out 5-seed evaluation on `{scenario}` workload (`{fabric_preset}`, Mean ± 95% CI, stateful switch queueing + τ=2 telemetry lag)."
-)
-disp_cols = [
-    "Routing Strategy",
-    "Peak Util (%)",
-    "p95 Delay (ms)",
-    "Drop Rate (%)",
-    "FCT (ms)",
-    "Throughput (Gbps)",
-    "Fiedler λ₂",
-    "p-val (vs Proposed)",
-]
-st.dataframe(pd.DataFrame(ms_summary)[disp_cols], use_container_width=True, hide_index=True)
-
-c_chart, c_abl = st.columns([1.15, 1.0])
-with c_chart:
-    df_plot = pd.DataFrame(ms_summary)
-    fig_qos = go.Figure()
-    fig_qos.add_trace(go.Bar(name="Drop Rate (%)", x=df_plot["Routing Strategy"], y=df_plot["_drop_mean"], marker_color="#ff5a5f"))
-    fig_qos.add_trace(go.Bar(name="Flow Completion Time (ms)", x=df_plot["Routing Strategy"], y=df_plot["_fct_mean"], marker_color="#38bdf8"))
-    fig_qos.update_layout(
-        barmode="group",
-        title=f"5-Seed Mean Drop Rate & FCT — {scenario}",
-        paper_bgcolor="#060c1d",
-        plot_bgcolor="#091229",
-        font=dict(color="#e2e8f0"),
-        height=290,
-        margin=dict(l=20, r=20, t=42, b=20),
-    )
-    st.plotly_chart(fig_qos, use_container_width=True)
-
-with c_abl:
-    st.markdown("**2×2 Ablation Matrix (Isolating Neural Forecast vs. Spectral λ₂)**")
-    st.dataframe(pd.DataFrame(ms_ablation), use_container_width=True, hide_index=True)
-    st.download_button(
-        label="⬇️ Export Benchmark Summary (CSV)",
-        data=pd.DataFrame(ms_summary)[disp_cols].to_csv(index=False),
-        file_name=f"benchmark_{scenario.lower().replace(' ', '_')}.csv",
-        mime="text/csv",
-    )
-
-st.divider()
-st.subheader("2. Deep Learning Traffic Forecasting & Congestion Evaluation")
-fc_df = pd.DataFrame(
-    [
-        {
-            "Model": "GRU (Primary Forecaster)",
-            "MAE (Gbps)": round(gru_eval["mae"], 2),
-            "RMSE (Gbps)": round(gru_eval["rmse"], 2),
-            "MAPE (%)": round(gru_eval["mape"], 1),
-            "Precision": round(gru_eval["precision"] or 0.0, 2),
-            "Recall": round(gru_eval["recall"] or 0.0, 2),
-            "High-Cong F1": round(gru_eval["f1"] or 0.0, 2),
-            "3-Class Macro-F1": round(gru_eval["macro_f1_3class"] or 0.0, 2),
-            "TP/FP/FN": f"{gru_eval['tp']}/{gru_eval['fp']}/{gru_eval['fn']}",
-            "Train (ms)": round(gru_ms, 0),
-        },
-        {
-            "Model": "MLP (Feed-Forward Baseline)",
-            "MAE (Gbps)": round(mlp_eval["mae"], 2),
-            "RMSE (Gbps)": round(mlp_eval["rmse"], 2),
-            "MAPE (%)": round(mlp_eval["mape"], 1),
-            "Precision": round(mlp_eval["precision"] or 0.0, 2),
-            "Recall": round(mlp_eval["recall"] or 0.0, 2),
-            "High-Cong F1": round(mlp_eval["f1"] or 0.0, 2),
-            "3-Class Macro-F1": round(mlp_eval["macro_f1_3class"] or 0.0, 2),
-            "TP/FP/FN": f"{mlp_eval['tp']}/{mlp_eval['fp']}/{mlp_eval['fn']}",
-            "Train (ms)": round(mlp_ms, 0),
-        },
-    ]
-)
-st.dataframe(fc_df, use_container_width=True, hide_index=True)
-
-c_fc1, c_fc2 = st.columns([1.3, 1.0])
-with c_fc1:
-    fig_ts = go.Figure()
-    fig_ts.add_trace(go.Scatter(y=extras["y_te_peak"], name="Actual Peak Link (Gbps)", line=dict(color="#38bdf8", width=2.2)))
-    fig_ts.add_trace(go.Scatter(y=extras["gru_te_peak"], name="GRU Forecast (Gbps)", line=dict(color="#34d399", width=2.0, dash="dash")))
-    fig_ts.add_trace(go.Scatter(y=extras["mlp_te_peak"], name="MLP Forecast (Gbps)", line=dict(color="#fbbf24", width=1.8, dash="dot")))
-    fig_ts.update_layout(
-        title="Held-Out Test Split: Actual vs. Predicted Peak Link Load",
-        yaxis_title="Gbps",
-        paper_bgcolor="#060c1d",
-        plot_bgcolor="#091229",
-        font=dict(color="#e2e8f0"),
-        height=280,
-        margin=dict(l=20, r=20, t=40, b=20),
-    )
-    st.plotly_chart(fig_ts, use_container_width=True)
-
-with c_fc2:
-    snap_states = classify_congestion_states(np.asarray(extras["snap_loads"]), np.asarray(extras["edge_caps"]))
-    cong_rows = [
-        {
-            "Link": extras["edge_labels"][i],
-            "Cap (G)": extras["edge_caps"][i],
-            "Current (G)": round(extras["snap_loads"][i], 1),
-            "Pred (G)": round(extras["snap_pred"][i], 1),
-            "Util (%)": round(extras["snap_loads"][i] / max(extras["edge_caps"][i], 1.0) * 100.0, 1),
-            "State": snap_states[i],
-        }
-        for i in range(len(extras["edge_labels"]))
-    ]
-    st.markdown("**Per-Link Congestion State Snapshot (Proposed)**")
-    st.dataframe(pd.DataFrame(cong_rows).sort_values("Util (%)", ascending=False), use_container_width=True, hide_index=True, height=245)
-
-if "ali_report" in extras:
-    st.markdown("**Alibaba GPU v2026 — Multi-Horizon `.keras` RX/TX Inference & Classification Report**")
-    ali_m = load_keras_model_cached("alibaba_forecaster.keras")
-    ali_rep = extras["ali_report"]
-    ali_bnd = extras["ali_bundle"]
-    srvs = sorted(set(ali_bnd["meta_servers"].tolist()))
-    c_as1, c_as2 = st.columns([1.2, 1.5])
-    with c_as1:
-        sel_s = st.selectbox("Server ID", srvs, index=0)
-    with c_as2:
-        h_pick = st.radio("Forecasting Horizon", [1, 3, 6], horizontal=True, format_func=lambda h: f"t + {h} hour(s)")
-    ms = ali_bnd["meta_servers"] == sel_s
-    Xs = ((ali_bnd["X_test"][ms] - ali_bnd["scaler_mean"]) / ali_bnd["scaler_std"]).astype(np.float32)
-    ys = ali_bnd["y_test"][ms]
-    ts = ali_bnd["meta_t"][ms]
-    ps = np.clip(np.expm1(np.clip(ali_m.predict(Xs, verbose=0), -2.0, 10.0)), 0.0, None)
-    hi = h_pick - 1
-    crx, ctx_col = st.columns(2)
-    with crx:
-        frx = go.Figure()
-        frx.add_trace(go.Scatter(x=ts + h_pick, y=ys[:, hi, 0], name="Actual RX (GiB/s)", line=dict(color="#38bdf8", width=2.2)))
-        frx.add_trace(go.Scatter(x=ts + h_pick, y=ps[:, hi, 0], name="Predicted RX (.keras)", line=dict(color="#34d399", width=2.0, dash="dash")))
-        frx.update_layout(title=f"Server {sel_s} — RX (t+{h_pick}h)", yaxis_title="GiB/s", paper_bgcolor="#060c1d", plot_bgcolor="#091229", font=dict(color="#e2e8f0"), height=260, margin=dict(l=20, r=20, t=38, b=20))
-        st.plotly_chart(frx, use_container_width=True)
-    with ctx_col:
-        ftx = go.Figure()
-        ftx.add_trace(go.Scatter(x=ts + h_pick, y=ys[:, hi, 1], name="Actual TX (GiB/s)", line=dict(color="#fbbf24", width=2.2)))
-        ftx.add_trace(go.Scatter(x=ts + h_pick, y=ps[:, hi, 1], name="Predicted TX (.keras)", line=dict(color="#a78bfa", width=2.0, dash="dash")))
-        ftx.update_layout(title=f"Server {sel_s} — TX (t+{h_pick}h)", yaxis_title="GiB/s", paper_bgcolor="#060c1d", plot_bgcolor="#091229", font=dict(color="#e2e8f0"), height=260, margin=dict(l=20, r=20, t=38, b=20))
-        st.plotly_chart(ftx, use_container_width=True)
-
-    cr_rows = [
-        {"Class": cn, **{k: round(v, 4) if isinstance(v, float) else v for k, v in cv.items()}}
-        for cn, cv in ali_rep["classification_report"].items()
-        if isinstance(cv, dict)
-    ]
-    st.dataframe(pd.DataFrame(cr_rows), use_container_width=True, hide_index=True)
-
-st.divider()
-st.subheader("3. Spectral Graph Theory (A, D, L = D − A, λ₂) & SVD Traffic Decomposition")
-lsnap = extras["laplacian_snap"]
-nodes_ord = lsnap["node_order"]
-A_mat, D_mat, L_mat = lsnap["adjacency"], lsnap["degree"], lsnap["laplacian"]
-sym_err = float(np.max(np.abs(L_mat - L_mat.T)))
-row_err = float(np.max(np.abs(L_mat.sum(axis=1))))
-
-m_l1, m_l2, m_l3, m_l4 = st.columns(4)
-m_l1.metric("Matrix Dimensions", f"{L_mat.shape[0]} × {L_mat.shape[1]}")
-m_l2.metric("Symmetry ||L - Lᵀ||∞", f"{sym_err:.2e}")
-m_l3.metric("Row-Sum ||L·1||∞", f"{row_err:.2e}")
-m_l4.metric("Fiedler λ₂ (Peak Step)", f"{lsnap['fiedler_value']:.4f}")
-
-c_a, c_d, c_l = st.columns(3)
-for col_box, title_txt, mat_data, cscale in [
-    (c_a, "Adjacency Matrix A (Residual-Weighted)", A_mat, "Blues"),
-    (c_d, "Degree Matrix D (Node Connectivity)", D_mat, "Teal"),
-    (c_l, "Graph Laplacian L = D − A", L_mat, "RdBu_r"),
-]:
-    with col_box:
-        fig_m = go.Figure(
-            data=go.Heatmap(
-                z=mat_data,
-                x=nodes_ord,
-                y=nodes_ord,
-                colorscale=cscale,
-                hovertemplate="%{y} ↔ %{x}: %{z:.3f}<extra></extra>",
-            )
-        )
-        fig_m.update_layout(
-            title=title_txt,
-            paper_bgcolor="#060c1d",
-            plot_bgcolor="#091229",
-            font=dict(color="#e2e8f0", size=10),
-            height=300,
-            margin=dict(l=10, r=10, t=38, b=10),
-        )
-        st.plotly_chart(fig_m, use_container_width=True)
-
-c_eig, c_svd = st.columns(2)
-with c_eig:
-    eigs_all = lsnap["eigenvalues"]
-    fig_eigs = go.Figure(
-        go.Bar(
-            x=[f"λ{i+1}" for i in range(len(eigs_all))],
-            y=eigs_all,
-            marker_color=["#34d399" if i == 1 else "#38bdf8" for i in range(len(eigs_all))],
-        )
-    )
-    fig_eigs.update_layout(
-        title="Full Laplacian Eigenspectrum (λ₂ Fiedler Highlighted)",
-        paper_bgcolor="#060c1d",
-        plot_bgcolor="#091229",
-        font=dict(color="#e2e8f0"),
-        height=270,
-        margin=dict(l=20, r=20, t=40, b=20),
-    )
-    st.plotly_chart(fig_eigs, use_container_width=True)
-
-with c_svd:
-    decomp = decompose_traffic_lowrank_sparse(extras["T_flat"][:80, :32], rank=svd_rank)
-    anom_scores = decomp["anomaly_scores"]
-    anom_thresh = float(np.mean(anom_scores) + 1.5 * np.std(anom_scores))
-    fig_anom = go.Figure()
-    fig_anom.add_trace(
-        go.Bar(
-            x=list(range(len(anom_scores))),
-            y=anom_scores,
-            name="Sparse Residual ||S_t||₂",
-            marker_color=["#ff5a5f" if v >= anom_thresh else "#38bdf8" for v in anom_scores],
-        )
-    )
-    fig_anom.add_hline(y=anom_thresh, line_dash="dash", line_color="#fbbf24", annotation_text="μ + 1.5σ Anomaly Threshold")
-    fig_anom.update_layout(
-        title=f"SVD Low-Rank + Sparse Anomaly (T = L_k + S, Rank-{svd_rank}: {decomp['top_k_energy_pct']:.1f}% Energy)",
-        xaxis_title="Timestep t",
-        yaxis_title="||S_t||₂ (Gbps)",
-        paper_bgcolor="#060c1d",
-        plot_bgcolor="#091229",
-        font=dict(color="#e2e8f0"),
-        height=270,
-        margin=dict(l=20, r=20, t=40, b=20),
-    )
-    st.plotly_chart(fig_anom, use_container_width=True)
-
-with st.expander("Advanced Details: Math-to-Routing Step Inspector, 64-Host SVD Scaling & OpenFlow 1.3 Export"):
-    tl_pr = payload["timelines"]["Predictive + Spectral (Proposed)"]
-    tl_sp = payload["timelines"]["Shortest-Path"]
-    max_step = max(1, len(tl_pr) - 1)
-    min_step = 0 if max_step <= 20 else min(15, max_step - 1)
-    def_step = min(max_step // 2 if max_step <= 20 else 65, max_step)
-    step_t = st.slider("Inspect Routing Timestep t", min_step, max_step, def_step, 1, key=f"m2r_step_{payload['scenario']}")
-    step_t = max(0, min(step_t, len(tl_pr) - 1))
-    fr_pr, fr_sp = tl_pr[step_t], tl_sp[step_t]
-    m2r_df = pd.DataFrame(
+cfg_c1, cfg_c2, cfg_c3, cfg_c4, cfg_c5, cfg_c6 = st.columns([1.6, 1.15, 1.15, 1.0, 0.85, 0.85])
+with cfg_c1:
+    dataset_source = st.selectbox(
+        "Dataset Source",
         [
-            {"Candidate Path": "Leaf → SPN-0 → Leaf", "α·Û": round(alpha * fr_pr["spn0_u"], 4), "β·D": round(beta * fr_pr["spn0_d"], 4), "γ·S": round(gamma * fr_pr["spn0_s"], 4), "C(p)": fr_pr["spn0_cost"], "WCMP (%)": fr_pr["spn0_share"]},
-            {"Candidate Path": "Leaf → SPN-1 → Leaf", "α·Û": round(alpha * fr_pr["spn1_u"], 4), "β·D": round(beta * fr_pr["spn1_d"], 4), "γ·S": round(gamma * fr_pr["spn1_s"], 4), "C(p)": fr_pr["spn1_cost"], "WCMP (%)": fr_pr["spn1_share"]},
-        ]
+            "Alibaba Cluster Trace GPU v2026 (Real Server RX/TX)",
+            "Synthetic Clos Traffic (Controlled Experiments)",
+        ],
+        index=0,
     )
-    st.dataframe(m2r_df, use_container_width=True, hide_index=True)
+is_alibaba = dataset_source.startswith("Alibaba")
+with cfg_c2:
+    sim_mode = st.selectbox(
+        "Simulation Mode",
+        ["OD-Matrix Simulation", "Flow-Level Simulation"],
+        index=0,
+    )
+with cfg_c3:
+    topo_preset = st.selectbox(
+        "Network Topology",
+        ["Pod-8H", "Cluster-32H"],
+        index=0,
+        disabled=is_alibaba,
+        format_func=lambda k: FABRIC_PRESETS[k].name,
+    )
+with cfg_c4:
+    scenario = st.selectbox(
+        "Traffic Scenario",
+        ["Normal", "Link Failure", "Bursty", "Incast", "Hotspot", "Uniform"],
+        index=1,
+        disabled=is_alibaba,
+    )
+with cfg_c5:
+    link_cap = st.number_input("Link Cap (Gbps)", min_value=40.0, max_value=400.0, value=100.0, step=20.0)
+with cfg_c6:
+    svd_rank = st.slider("SVD Rank-k", 1, 5, 3, 1)
+
+with st.expander("Advanced Experiment Settings & Controller Cost Weights (α, β, γ)", expanded=False):
+    wc1, wc2, wc3, wc4, wc5, wc6 = st.columns(6)
+    alpha = wc1.slider("α (Predicted Util)", 0.10, 1.00, 0.55, 0.05)
+    beta = wc2.slider("β (Queueing Delay)", 0.05, 0.80, 0.30, 0.05)
+    gamma = wc3.slider("γ (Spectral λ₂)", 0.00, 0.60, 0.20, 0.05)
+    forecast_horizon = wc4.selectbox("Forecast Horizon", [1, 3, 6], index=0, format_func=lambda h: f"H={h}")
+    sim_duration = wc5.number_input("Duration (Steps)", min_value=10, max_value=60, value=30, step=5)
+    exp_seed = wc6.number_input("Random Seed", min_value=1, max_value=9999, value=42, step=1)
+
+cfg_sig = (dataset_source, topo_preset, scenario, float(link_cap), int(sim_duration), int(exp_seed))
+if "exp_state" not in st.session_state or st.session_state.get("exp_cfg_sig") != cfg_sig:
+    st.session_state["exp_state"] = init_experiment_state(
+        dataset_source=dataset_source,
+        topology_preset=topo_preset,
+        scenario=scenario,
+        alpha=alpha,
+        beta=beta,
+        gamma=gamma,
+        svd_rank=svd_rank,
+        link_cap_gbps=link_cap,
+        sim_mode="od_matrix",
+    )
+    st.session_state["exp_state"]["max_steps"] = min(int(sim_duration), st.session_state["exp_state"]["max_steps"])
+    st.session_state["exp_cfg_sig"] = cfg_sig
+    st.session_state.pop("flow_sim_cache", None)
+
+st.session_state["exp_id"] = f"EXP-{int(exp_seed)}-{topo_preset[:3].upper()}-{'FL' if sim_mode.startswith('Flow') else 'OD'}"
+
+state = st.session_state["exp_state"]
+state["alpha"] = float(alpha)
+state["beta"] = float(beta)
+state["gamma"] = float(gamma)
+state["svd_rank"] = int(svd_rank)
+eff_cfg = FABRIC_PRESETS[state["topology_preset"]]
+
+# Topology & Model Status Summary Strip
+info_c1, info_c2, info_c3, info_c4, info_c5, info_c6, info_c7 = st.columns(7)
+info_c1.metric("Experiment ID", st.session_state.get("exp_id", "EXP-42"))
+info_c2.metric("Mode", "Flow-Level" if sim_mode.startswith("Flow") else "OD-Matrix")
+info_c3.metric("Topology", f"{state['topology_preset']} ({len(state['hosts'])}H)")
+info_c4.metric("Link Capacity", f"{state['link_cap_gbps']:.0f} Gbps")
+info_c5.metric("Forecaster", f"{state['model_info']['name']} (H={forecast_horizon})")
+info_c6.metric("Model Status", "Trained (.keras)" if "Pretrained" in state["model_info"]["status"] else "Trained (Live)")
+_lf_health = state.get("latest_frame", {}).get("severity", "Ready") if state.get("latest_frame") else "Ready"
+info_c7.metric("Network Health", _lf_health)
+
+# Dataset Provenance Disclosure
+if is_alibaba:
+    st.markdown(
+        '<div class="provenance-bar"><strong>Dataset Integrity Notice:</strong> '
+        'Using <strong>Alibaba Cluster Trace GPU v2026</strong> (limited 7-day hourly window, days 109–115, server-level RX/TX in GiB/s). '
+        'Alibaba does not publish source-to-destination OD pairs or physical switch wiring; server RX/TX forecasts are mapped onto the simulated '
+        f'<code>{state["topology_preset"]}</code> Clos topology (assumed {state["link_cap_gbps"]:.0f} Gbps links) for routing &amp; congestion evaluation.</div>',
+        unsafe_allow_html=True,
+    )
+else:
+    st.markdown(
+        f'<div class="provenance-bar"><strong>Controlled Synthetic Experiment:</strong> '
+        f'Simulating <code>{scenario}</code> workload on <code>{state["topology_preset"]}</code> ({state["link_cap_gbps"]:.0f} Gbps links) '
+        f'with automatic <strong>Predictive + Spectral (Proposed)</strong> adaptive routing and ECMP baseline comparison.</div>',
+        unsafe_allow_html=True,
+    )
+
+# Experiment Execution Controls
+ctrl_1, ctrl_2, ctrl_3, ctrl_4, ctrl_5, ctrl_6 = st.columns([1.2, 1.0, 1.0, 1.0, 1.2, 1.6])
+if ctrl_1.button("▶ Run Experiment", type="primary", use_container_width=True):
+    state["status"] = "running"
+    state["event_log"].append({"sim_t": state["current_step"], "wall_time": pd.Timestamp.now().strftime("%H:%M:%S"), "type": "EXPERIMENT_STARTED", "severity": "info", "message": f"Started {state['scenario']} experiment on {state['topology_preset']}."})
+    step_experiment(state, num_steps=18)
+    st.rerun()
+if ctrl_2.button("⏸ Pause", use_container_width=True, disabled=(state["status"] != "running")):
+    state["status"] = "paused"
+    st.rerun()
+if ctrl_3.button("⏯ Resume (+8)", use_container_width=True, disabled=(state["current_step"] >= state["max_steps"])):
+    state["status"] = "running"
+    step_experiment(state, num_steps=8)
+    st.rerun()
+if ctrl_4.button("⏭ Complete All", use_container_width=True, disabled=(state["current_step"] >= state["max_steps"])):
+    state["status"] = "running"
+    step_experiment(state, num_steps=state["max_steps"] - state["current_step"])
+    st.rerun()
+if ctrl_5.button("↺ Reset", use_container_width=True):
+    st.session_state["exp_state"] = init_experiment_state(
+        dataset_source=dataset_source, topology_preset=topo_preset, scenario=scenario,
+        alpha=alpha, beta=beta, gamma=gamma, svd_rank=svd_rank, link_cap_gbps=link_cap,
+        sim_mode="od_matrix",
+    )
+    st.session_state["exp_state"]["max_steps"] = min(int(sim_duration), st.session_state["exp_state"]["max_steps"])
+    st.session_state.pop("flow_sim_cache", None)
+    st.rerun()
+ctrl_6.markdown(
+    f"**State:** `{state['status'].upper()}` · **Step:** `{state['current_step']} / {state['max_steps']}` · "
+    f"**Failed Links:** `{len(state['failed_links'])}`"
+)
+
+# ---------------------------------------------------------------------------
+# 2. INTERACTIVE NETWORK TOPOLOGY & 1-CLICK FAULT / TRAFFIC CONTROLS
+# ---------------------------------------------------------------------------
+st.markdown("#### 1. Interactive Network Topology, 1-Click Disturbances & Live AI Model Response")
+
+lf = state.get("latest_frame")
+cable_keys = [c["key"] for c in state["topo_cables"]]
+default_link_idx = next((i for i, k in enumerate(cable_keys) if k.startswith("TOR-") and "SPN-" in k), 0)
+primary_uplink = cable_keys[default_link_idx]
+has_custom_flow = state["traffic_modifiers"].get("custom_flow") is not None
+
+qa1, qa2, qa3, qa4, qa5 = st.columns(5)
+if primary_uplink in state["failed_links"]:
+    if qa1.button(f"Restore {primary_uplink.replace('|', ' ↔ ')}", use_container_width=True):
+        restore_link(state, primary_uplink)
+        st.rerun()
+else:
+    if qa1.button(f"Cut Fabric Link ({primary_uplink.replace('|', '↔')})", use_container_width=True):
+        if state["status"] == "ready":
+            state["status"] = "running"
+            step_experiment(state, num_steps=4)
+        inject_link_failure(state, primary_uplink)
+        st.rerun()
+
+if qa2.button("Give Traffic Spike (+55%)", use_container_width=True):
+    state["traffic_modifiers"]["spike_remaining"] = 5
+    state["event_log"].append({"sim_t": state["current_step"], "wall_time": pd.Timestamp.now().strftime("%H:%M:%S"), "type": "TRAFFIC_SPIKE", "severity": "warning", "message": "1-Click Traffic Spike (+55% for 5 steps) injected."})
+    if state["status"] == "ready":
+        state["status"] = "running"
+    step_experiment(state, num_steps=1)
+    st.rerun()
+
+if qa3.button("Trigger Incast (TOR-1)", use_container_width=True):
+    state["traffic_modifiers"]["incast_tor"] = "TOR-1"
+    state["event_log"].append({"sim_t": state["current_step"], "wall_time": pd.Timestamp.now().strftime("%H:%M:%S"), "type": "INCAST_INJECTED", "severity": "warning", "message": "1-Click Incast burst injected toward TOR-1."})
+    if state["status"] == "ready":
+        state["status"] = "running"
+    step_experiment(state, num_steps=1)
+    st.rerun()
+
+if has_custom_flow:
+    if qa4.button("Delete Added Flow", use_container_width=True):
+        state["traffic_modifiers"]["custom_flow"] = None
+        state["event_log"].append({"sim_t": state["current_step"], "wall_time": pd.Timestamp.now().strftime("%H:%M:%S"), "type": "FLOW_DELETED", "severity": "info", "message": "Removed injected custom OD flow."})
+        step_experiment(state, num_steps=1)
+        st.rerun()
+else:
+    if qa4.button("Add 60G Flow (H-0→H-7)", use_container_width=True):
+        state["traffic_modifiers"]["custom_flow"] = {"src": state["hosts"][0], "dst": state["hosts"][-1], "gbps": 60.0}
+        state["event_log"].append({"sim_t": state["current_step"], "wall_time": pd.Timestamp.now().strftime("%H:%M:%S"), "type": "FLOW_ADDED", "severity": "info", "message": f"Added 60 Gbps flow {state['hosts'][0]} → {state['hosts'][-1]}; tracing ECMP vs. Proposed reroute."})
+        if state["status"] == "ready":
+            state["status"] = "running"
+        step_experiment(state, num_steps=1)
+        st.rerun()
+
+if qa5.button("Restore All & Clear", use_container_width=True):
+    for fl in list(state["failed_links"]):
+        restore_link(state, fl)
+    state["traffic_modifiers"] = {"intensity": 1.0, "spike_remaining": 0, "incast_tor": None, "hotspot_host": None, "custom_flow": None}
+    st.rerun()
+
+if lf:
+    pred_peak_g = float(np.max(lf["pred_loads"]))
+    act_peak_g = float(np.max(lf["res_prop"]["loads"]))
+    risk_lbl = "HIGH RISK" if pred_peak_g >= 0.75 * state["link_cap_gbps"] else ("MODERATE" if pred_peak_g >= 0.55 * state["link_cap_gbps"] else "NORMAL")
+    spn_terms = lf["spn_meta"]["terms"]
+    spn_sh = lf["spn_meta"]["shares"]
+    best_spn = min(spn_terms, key=lambda s: spn_terms[s]["cost"])
+
+    ai_bar1, ai_bar2 = st.columns([2.4, 1.0])
+    with ai_bar1:
+        st.markdown(
+            f"**AI Model Prediction Dispatch (`{state['model_info']['name']}`):** "
+            f"Predictions `ŷ(e)` are normalized to `Û(e) = ŷ(e)/Cap(e)` and sent into `C(e) = 1 + α·Û² + β·D + γ·S(λ₂)` to update WCMP weights."
+        )
+    with ai_bar2:
+        if state.get("ai_active", True):
+            if st.button("AI Optimisation: ON (Click for Standby)", use_container_width=True):
+                state["ai_active"] = False
+                state["event_log"].append({"sim_t": state["current_step"], "wall_time": pd.Timestamp.now().strftime("%H:%M:%S"), "type": "AI_STANDBY", "severity": "warning", "message": "AI Predictive Routing paused (running reactive ECMP only; predictions still logged)."})
+                step_experiment(state, num_steps=1)
+                st.rerun()
+        else:
+            if st.button("⚡ Activate AI Predictive Routing", type="primary", use_container_width=True):
+                state["ai_active"] = True
+                state["event_log"].append({"sim_t": state["current_step"], "wall_time": pd.Timestamp.now().strftime("%H:%M:%S"), "type": "AI_ACTIVATED", "severity": "success", "message": f"Activated {state['model_info']['name']} + Spectral λ₂ WCMP routing to mitigate predicted congestion."})
+                step_experiment(state, num_steps=1)
+                st.rerun()
+
+    p1, p2, p3, p4 = st.columns(4)
+    p1.metric("1. AI Forecast (ŷ)", f"{pred_peak_g:.1f} Gbps", delta=risk_lbl, delta_color="inverse" if risk_lbl == "HIGH RISK" else "normal")
+    p2.metric("2. Faults / Peak Util", f"{len(state['failed_links'])} Cut | {lf['res_prop']['peak_util_pct']:.1f}%", delta=f"ECMP {lf['res_base']['peak_util_pct']:.1f}%", delta_color="off")
+    p3.metric("3. Spectral λ₂", f"{lf['res_prop']['fiedler_lambda2']:.4f}", delta=f"Best C={spn_terms[best_spn]['cost']:.2f} ({best_spn})", delta_color="off")
+    p4.metric("4. Controller Mode", f"{'AI ACTIVE' if state.get('ai_active', True) else 'AI STANDBY'} ({spn_sh[best_spn]:.0f}%)", delta=f"Drops {lf['res_prop']['drop_rate_pct']:.2f}% vs ECMP {lf['res_base']['drop_rate_pct']:.2f}%", delta_color="normal")
+
+    if lf.get("prediction_rows"):
+        with st.expander("Live AI Prediction Texts (Per-Link Forecast ŷ & Controller Action)", expanded=False):
+            st.dataframe(pd.DataFrame(lf["prediction_rows"]), use_container_width=True, hide_index=True)
+
+topo_col, ctrl_panel_col = st.columns([2.25, 1.0])
+node_ids = [n["id"] for n in state["topo_nodes"]]
+
+with ctrl_panel_col:
+    st.markdown("**Link Telemetry & Impairment Control**")
+    sel_link = st.selectbox("Select Network Link", cable_keys, index=default_link_idx)
+    a_n, b_n = sel_link.split("|", 1)
+    is_failed = sel_link in state["failed_links"]
+    tel_obs = extract_observable_link_telemetry(state, sel_link)
+
+    st.caption(
+        f"**{tel_obs['link']}** | Cap: `{tel_obs['configured_cap_gbps']:.0f}G` (Obs Eff: `{tel_obs['observable_effective_cap_gbps']:.0f}G`) | "
+        f"Load: `{tel_obs['throughput_gbps']:.1f}G` (`{tel_obs['utilisation_pct']:.1f}%`, EWMA `{tel_obs['ewma_utilisation_pct']:.1f}%`) | "
+        f"p95: `{tel_obs['queueing_delay_ms']:.2f} ms` | Loss: `{tel_obs['packet_loss_pct']:.2f}%` | "
+        f"Health: **{tel_obs['health_classification']}** (`{tel_obs['detection_evidence']}`)"
+    )
+    lc1, lc2 = st.columns(2)
+    if lc1.button("Inject Link Failure", use_container_width=True, disabled=is_failed):
+        inject_link_failure(state, sel_link)
+        st.rerun()
+    if lc2.button("Restore Link", use_container_width=True, disabled=(not is_failed)):
+        restore_link(state, sel_link)
+        st.rerun()
+
+    lc3, lc4 = st.columns(2)
+    is_silent_deg = sel_link in state.get("silent_degraded_links", set())
+    if is_silent_deg:
+        if lc3.button("Restore Degradation", use_container_width=True):
+            restore_silent_degradation(state, sel_link)
+            st.rerun()
+    else:
+        if lc3.button("Silent Degrade (0.25×)", use_container_width=True, disabled=is_failed):
+            inject_silent_degradation(state, sel_link, true_cap_scale=0.25)
+            st.rerun()
+    if lc4.button("Reduce Cap (40%)", use_container_width=True, disabled=is_failed):
+        inject_explicit_capacity_reduction(state, sel_link, scale=0.40)
+        st.rerun()
+
+    st.markdown("**Node Telemetry Inspector**")
+    sel_node = st.selectbox("Select Node (Host / Leaf / Spine)", node_ids, index=min(8, len(node_ids) - 1))
+    nbrs = sorted(list(state["G"].successors(sel_node)))
+    node_role = state["G"].nodes[sel_node]["role"].upper()
+    spn_sh_txt = ""
+    if lf and sel_node in lf["spn_meta"]["shares"]:
+        spn_sh_txt = f" | WCMP Share: `{lf['spn_meta']['shares'][sel_node]:.1f}%`"
+    st.caption(f"**{sel_node}** (`{node_role}`) | Connected to: `{', '.join(nbrs)}`{spn_sh_txt}")
+
+    st.markdown("**Traffic Disturbance Controls**")
+    new_int = st.slider("Traffic Intensity Multiplier", 0.5, 2.0, float(state["traffic_modifiers"]["intensity"]), 0.1)
+    state["traffic_modifiers"]["intensity"] = float(new_int)
+    tc1, tc2, tc3 = st.columns(3)
+    if tc1.button("Spike (+55%)", use_container_width=True):
+        state["traffic_modifiers"]["spike_remaining"] = 5
+        state["event_log"].append({"sim_t": state["current_step"], "wall_time": pd.Timestamp.now().strftime("%H:%M:%S"), "type": "TRAFFIC_SPIKE", "severity": "warning", "message": "Injected 5-step +55% traffic spike."})
+        if state["status"] == "ready":
+            state["status"] = "running"
+        step_experiment(state, num_steps=3)
+        st.rerun()
+    if tc2.button("Incast (TOR-1)", use_container_width=True):
+        state["traffic_modifiers"]["incast_tor"] = "TOR-1"
+        state["event_log"].append({"sim_t": state["current_step"], "wall_time": pd.Timestamp.now().strftime("%H:%M:%S"), "type": "INCAST_INJECTED", "severity": "warning", "message": "Injected many-to-one Incast disturbance toward TOR-1."})
+        if state["status"] == "ready":
+            state["status"] = "running"
+        step_experiment(state, num_steps=3)
+        st.rerun()
+    if tc3.button("Clear Disturb.", use_container_width=True):
+        state["traffic_modifiers"] = {"intensity": 1.0, "spike_remaining": 0, "incast_tor": None, "hotspot_host": None, "custom_flow": None}
+        st.rerun()
+
+    st.markdown("**Inject Custom Host-to-Host Flow (Path Trace)**")
+    fc1, fc2, fc3 = st.columns([1.0, 1.0, 1.0])
+    f_src = fc1.selectbox("Source", state["hosts"], index=0, key="cf_src")
+    f_dst = fc2.selectbox("Dest", state["hosts"], index=len(state["hosts"]) - 1, key="cf_dst")
+    f_gbps = fc3.number_input("Rate (G)", min_value=10.0, max_value=95.0, value=55.0, step=5.0, key="cf_gbps")
+    if st.button("Inject & Trace OD Flow", use_container_width=True, disabled=(f_src == f_dst)):
+        state["traffic_modifiers"]["custom_flow"] = {"src": f_src, "dst": f_dst, "gbps": float(f_gbps)}
+        state["event_log"].append({"sim_t": state["current_step"], "wall_time": pd.Timestamp.now().strftime("%H:%M:%S"), "type": "CUSTOM_FLOW_INJECTED", "severity": "info", "message": f"Injected {f_gbps:.0f} Gbps flow {f_src} → {f_dst}; tracing ECMP vs. Proposed paths."})
+        if state["status"] == "ready":
+            state["status"] = "running"
+        step_experiment(state, num_steps=2)
+        st.rerun()
+
+with topo_col:
+    compare_view = st.radio(
+        "Schematic View",
+        ["Side-by-Side: Baseline ECMP vs. Proposed", "Single Proposed Fabric"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+    frontend_payload = {
+        "compare_mode": compare_view.startswith("Side-by-Side"),
+        "topo_nodes": state["topo_nodes"],
+        "topo_cables": state["topo_cables"],
+        "failed_links": sorted(list(state["failed_links"])),
+        "cable_util": lf["cable_util"] if lf else {},
+        "cable_gbps": lf["cable_gbps"] if lf else {},
+        "cable_util_base": lf["cable_util_base"] if lf else {},
+        "cable_gbps_base": lf["cable_gbps_base"] if lf else {},
+        "flow_trace": lf.get("flow_trace") if lf else None,
+        "spine_shares": lf["spn_meta"]["shares"] if lf else {},
+        "severity": lf["severity"] if lf else "Ready",
+        "step": lf["step"] if lf else 0,
+        "fiedler": lf["res_prop"]["fiedler_lambda2"] if lf else 0.0,
+        "peak_util": lf["res_prop"]["peak_util_pct"] if lf else 0.0,
+        "peak_util_base": lf["res_base"]["peak_util_pct"] if lf else 0.0,
+        "throughput_gbps": lf["res_prop"]["throughput_gbps"] if lf else 0.0,
+        "throughput_base": lf["res_base"]["throughput_gbps"] if lf else 0.0,
+        "drop_rate_pct": lf["res_prop"]["drop_rate_pct"] if lf else 0.0,
+        "drop_rate_base": lf["res_base"]["drop_rate_pct"] if lf else 0.0,
+        "intensity": state["traffic_modifiers"]["intensity"],
+        "spike_active": state["traffic_modifiers"]["spike_remaining"] > 0,
+        "incast_tor": state["traffic_modifiers"]["incast_tor"],
+        "selected_link": sel_link,
+        "selected_node": sel_node,
+    }
+    components.html(build_simulation_html(frontend_payload), height=540, scrolling=False)
+
+# ---------------------------------------------------------------------------
+# 3. AUTOMATIC ADAPTIVE ROUTING DECISION & BEFORE-AND-AFTER OUTCOME
+# ---------------------------------------------------------------------------
+st.markdown("#### 2. Automatic Adaptive Routing Decision & Before-and-After Outcome")
+dec = state.get("latest_decision")
+hist = state["history"]
+
+if dec and len(hist["steps"]) > 0:
+    d_col, bna_col = st.columns([1.25, 1.0])
+    with d_col:
+        st.markdown(
+            f"""
+            <div class="decision-box">
+                <strong>Automatic Strategy:</strong> Predictive + Spectral (Proposed) — Step t={dec['step']}<br/>
+                <strong>Original Route:</strong> {dec['original_route']}<br/>
+                <strong>Alternative Route Selected:</strong> {dec['alternative_route']}<br/>
+                <strong>Calculated Justification:</strong> {dec['reason']}<br/>
+                <strong>Measured Outcome:</strong> {dec['outcome']}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with bna_col:
+        b_tp, p_tp = float(np.mean(hist["throughput_base"])), float(np.mean(hist["throughput_prop"]))
+        b_dr, p_dr = float(np.mean(hist["drop_rate_base"])), float(np.mean(hist["drop_rate_prop"]))
+        b_dl, p_dl = float(np.mean(hist["p95_delay_base"])), float(np.mean(hist["p95_delay_prop"]))
+        b_fc, p_fc = float(np.mean(hist["fct_base"])), float(np.mean(hist["fct_prop"]))
+        bna_df = pd.DataFrame(
+            [
+                {"Metric": "Mean Throughput (Gbps)", "Baseline (ECMP)": round(b_tp, 2), "Proposed": round(p_tp, 2), "Change": f"{((p_tp - b_tp)/max(b_tp, 1e-6)*100):+.2f}%"},
+                {"Metric": "Mean Drop Rate (%)", "Baseline (ECMP)": round(b_dr, 3), "Proposed": round(p_dr, 3), "Change": f"{(p_dr - b_dr):+.3f} pp"},
+                {"Metric": "Mean p95 Delay (ms)", "Baseline (ECMP)": round(b_dl, 3), "Proposed": round(p_dl, 3), "Change": f"{((p_dl - b_dl)/max(b_dl, 1e-6)*100):+.2f}%"},
+                {"Metric": "Mean FCT (ms)", "Baseline (ECMP)": round(b_fc, 3), "Proposed": round(p_fc, 3), "Change": f"{((p_fc - b_fc)/max(b_fc, 1e-6)*100):+.2f}%"},
+            ]
+        )
+        st.dataframe(bna_df, use_container_width=True, hide_index=True)
+else:
+    st.info("Click **Run Experiment** above to execute baseline vs. proposed routing and inspect live routing justifications and Before-and-After metrics.")
+
+if sim_mode.startswith("Flow"):
+    st.markdown("#### 2b. Persistent Flow-Level Simulation & Flow Inspection")
+    fl_sig = (
+        state["topology_preset"],
+        state["scenario"],
+        float(state["link_cap_gbps"]),
+        int(sim_duration),
+        int(exp_seed),
+        float(state["traffic_modifiers"]["intensity"]),
+        bool(state.get("ai_active", True)),
+        tuple(sorted(state["failed_links"])),
+        tuple(sorted(state.get("silent_degraded_links", set()))),
+    )
+    if st.session_state.get("flow_sim_sig") != fl_sig:
+        st.session_state["flow_sim_cache"] = run_flow_level_experiment(
+            topology_preset=state["topology_preset"],
+            scenario="Bursty" if state["scenario"] in ("Normal", "Link Failure") else state["scenario"],
+            link_cap_gbps=float(state["link_cap_gbps"]),
+            timesteps=min(20, int(sim_duration)),
+            seed=int(exp_seed),
+            intensity=float(state["traffic_modifiers"]["intensity"]),
+            strategy="Predictive + Spectral (Proposed)" if state.get("ai_active", True) else "ECMP (5-Tuple Hash)",
+            failed_links=set(state["failed_links"]),
+            silent_degraded_links=set(state.get("silent_degraded_links", set())),
+        )
+        st.session_state["flow_sim_sig"] = fl_sig
+    fl_res = st.session_state["flow_sim_cache"]
+    fl_sum = fl_res["summary"]
+    fm1, fm2, fm3, fm4, fm5, fm6 = st.columns(6)
+    fm1.metric("Delivered (Flow)", f"{fl_sum['delivered_gbps_mean']:.1f} Gbps")
+    fm2.metric("Flow Drop Rate", f"{fl_sum['drop_rate_pct_mean']:.2f}%")
+    fm3.metric("Mean / p95 Latency", f"{fl_sum['mean_latency_ms']:.2f} / {fl_sum['p95_latency_ms']:.2f} ms")
+    fm4.metric("SLA Compliance", f"{fl_sum['sla_compliance_pct']:.1f}%")
+    fm5.metric("Jain Fairness", f"{fl_sum['flow_jain_fairness']:.4f}")
+    fm6.metric("Rejected / Unreach.", f"{fl_sum.get('rejected_flows', 0)} / {fl_sum.get('unreachable_flows', 0)}")
+
+    fl_steps = [r["t"] for r in fl_res["step_records"]]
+    fl_fig = go.Figure()
+    fl_fig.add_trace(go.Scatter(x=fl_steps, y=[r["offered_gbps"] for r in fl_res["step_records"]], name="Offered (Gbps)", line=dict(color="#64748B", dash="dash")))
+    fl_fig.add_trace(go.Scatter(x=fl_steps, y=[r["delivered_gbps"] for r in fl_res["step_records"]], name="Delivered (Gbps)", line=dict(color="#15803D", width=2.4)))
+    fl_fig.add_trace(go.Scatter(x=fl_steps, y=[r["drop_rate_pct"] for r in fl_res["step_records"]], name="Drop Rate (%)", yaxis="y2", line=dict(color="#DC2626", width=2.0)))
+    fl_fig.update_layout(
+        title=f"Flow-Level Throughput & Drops ({'AI Proposed' if state.get('ai_active', True) else 'ECMP Standby'})",
+        xaxis_title="Interval t",
+        yaxis_title="Gbps",
+        yaxis2=dict(title="Drop Rate (%)", overlaying="y", side="right", showgrid=False),
+        height=250,
+        **PLOT_LAYOUT,
+    )
+    st.plotly_chart(fl_fig, use_container_width=True)
+
+    with st.expander("Flow-Level Inspection (Operational View — Predicted Class Only)", expanded=True):
+        st.dataframe(pd.DataFrame(fl_res["operational_flows"]), use_container_width=True, hide_index=True)
+        if st.checkbox("Show Evaluation-Only True vs. Predicted Traffic Class", value=False):
+            st.caption("Evaluation-only view: `true_class_eval_only` is never exposed to the routing controller.")
+            st.dataframe(pd.DataFrame(fl_res["evaluation_flows"]), use_container_width=True, hide_index=True)
+
+# ---------------------------------------------------------------------------
+# 4. SIX ESSENTIAL PERFORMANCE GRAPHS (2-COLUMN x 3-ROW LAYOUT)
+# ---------------------------------------------------------------------------
+st.markdown("#### 3. Six Essential Performance Graphs")
+steps_x = hist["steps"]
+g1, g2 = st.columns(2)
+with g1:
+    if steps_x:
+        fig1 = go.Figure()
+        fig1.add_trace(go.Scatter(x=steps_x, y=hist["actual_rx"], name=f"Actual RX ({state['rx_unit']})", line=dict(color="#1D4ED8", width=2.2)))
+        fig1.add_trace(go.Scatter(x=steps_x, y=hist["pred_rx"], name=f"Predicted RX ({state['rx_unit']})", line=dict(color="#0284C7", width=1.8, dash="dash")))
+        fig1.add_trace(go.Scatter(x=steps_x, y=hist["actual_tx"], name=f"Actual TX ({state['rx_unit']})", line=dict(color="#15803D", width=2.0)))
+        fig1.add_trace(go.Scatter(x=steps_x, y=hist["pred_tx"], name=f"Predicted TX ({state['rx_unit']})", line=dict(color="#D97706", width=1.8, dash="dot")))
+        fig1.update_layout(title="Graph 1 — Actual vs. Predicted Traffic (RX & TX)", xaxis_title="Timestep", yaxis_title=state["rx_unit"], height=270, **PLOT_LAYOUT)
+        st.plotly_chart(fig1, use_container_width=True)
+    else:
+        st.plotly_chart(_empty_chart("Graph 1 — Actual vs. Predicted Traffic (RX & TX)", state["rx_unit"]), use_container_width=True)
+
+with g2:
+    if steps_x:
+        fig2 = go.Figure()
+        fig2.add_trace(go.Scatter(x=steps_x, y=hist["peak_util_base"], name="ECMP Peak Link Util (%)", line=dict(color="#DC2626", width=2.0, dash="dash")))
+        fig2.add_trace(go.Scatter(x=steps_x, y=hist["peak_util_prop"], name="Proposed Peak Link Util (%)", line=dict(color="#1D4ED8", width=2.4)))
+        fig2.add_hline(y=100.0, line_dash="dot", line_color="#DC2626", annotation_text="100% Capacity Threshold")
+        fig2.update_layout(title="Graph 2 — Peak Link Utilisation Over Time", xaxis_title="Timestep", yaxis_title="Utilisation (%)", height=270, **PLOT_LAYOUT)
+        st.plotly_chart(fig2, use_container_width=True)
+    else:
+        st.plotly_chart(_empty_chart("Graph 2 — Peak Link Utilisation Over Time", "Utilisation (%)"), use_container_width=True)
+
+g3, g4 = st.columns(2)
+with g3:
+    if steps_x:
+        fig3 = go.Figure()
+        fig3.add_trace(go.Bar(x=steps_x, y=hist["congestion_count_prop"], name="Congested Links (≥55% Cap)", marker_color=["#DC2626" if s == "Critical" else ("#D97706" if s in ("Warning", "Congested") else "#15803D") for s in hist["congestion_severity_prop"]]))
+        fig3.update_layout(title="Graph 3 — Congestion Development Over Time (Simulated Thresholds)", xaxis_title="Timestep", yaxis_title="Affected Links", height=270, **PLOT_LAYOUT)
+        st.plotly_chart(fig3, use_container_width=True)
+    else:
+        st.plotly_chart(_empty_chart("Graph 3 — Congestion Development Over Time", "Affected Links"), use_container_width=True)
+
+with g4:
+    if steps_x:
+        fig4 = go.Figure()
+        fig4.add_trace(go.Scatter(x=steps_x, y=hist["throughput_base"], name="Baseline ECMP (Gbps)", line=dict(color="#64748B", width=2.0, dash="dash")))
+        fig4.add_trace(go.Scatter(x=steps_x, y=hist["throughput_prop"], name="Proposed Adaptive (Gbps)", line=dict(color="#15803D", width=2.4)))
+        fig4.update_layout(title="Graph 4 — Delivered Throughput Comparison", xaxis_title="Timestep", yaxis_title="Gbps", height=270, **PLOT_LAYOUT)
+        st.plotly_chart(fig4, use_container_width=True)
+    else:
+        st.plotly_chart(_empty_chart("Graph 4 — Delivered Throughput Comparison", "Gbps"), use_container_width=True)
+
+g5, g6 = st.columns(2)
+with g5:
+    if steps_x:
+        fig5 = go.Figure()
+        fig5.add_trace(go.Scatter(x=steps_x, y=hist["drop_rate_base"], name="ECMP Drop Rate (%)", line=dict(color="#DC2626", width=2.0)))
+        fig5.add_trace(go.Scatter(x=steps_x, y=hist["drop_rate_prop"], name="Proposed Drop Rate (%)", line=dict(color="#15803D", width=2.2)))
+        fig5.add_trace(go.Scatter(x=steps_x, y=hist["p95_delay_prop"], name="Proposed p95 Delay (ms)", yaxis="y2", line=dict(color="#0284C7", width=1.8, dash="dot")))
+        fig5.update_layout(
+            title="Graph 5 — Packet Drops (%) & p95 Latency (ms)", xaxis_title="Timestep", yaxis_title="Drop Rate (%)",
+            yaxis2=dict(title="p95 Delay (ms)", overlaying="y", side="right", showgrid=False), height=270, **PLOT_LAYOUT,
+        )
+        st.plotly_chart(fig5, use_container_width=True)
+    else:
+        st.plotly_chart(_empty_chart("Graph 5 — Packet Drops (%) & p95 Latency (ms)", "Drop Rate (%)"), use_container_width=True)
+
+with g6:
+    if steps_x and hist["path_shares"]:
+        fig6 = go.Figure()
+        spn_names = sorted(hist["path_shares"][0].keys())
+        colors = ["#1D4ED8", "#15803D", "#0284C7", "#D97706"]
+        for i_s, spn in enumerate(spn_names):
+            fig6.add_trace(go.Scatter(x=steps_x, y=[ps.get(spn, 0.0) for ps in hist["path_shares"]], name=f"{spn} WCMP (%)", line=dict(color=colors[i_s % len(colors)], width=2.2)))
+        fig6.update_layout(title="Graph 6 — Adaptive Traffic Distribution Across Spine Paths", xaxis_title="Timestep", yaxis_title="Traffic Share (%)", yaxis_range=[0, 105], height=270, **PLOT_LAYOUT)
+        st.plotly_chart(fig6, use_container_width=True)
+    else:
+        st.plotly_chart(_empty_chart("Graph 6 — Adaptive Traffic Distribution Across Spine Paths", "Share (%)"), use_container_width=True)
+
+# ---------------------------------------------------------------------------
+# 5. AI TRAFFIC PREDICTION & CONGESTION EVALUATION
+# ---------------------------------------------------------------------------
+st.markdown("#### 4. AI Forecasting & Congestion Classification Evaluation")
+ai_c1, ai_c2 = st.columns([1.1, 1.2])
+with ai_c1:
+    mi = state["model_info"]
+    fe = state["forecast_eval"]["gru"]
+    eval_rows = [
+        {"Metric": "Model Architecture", "Value": mi["name"]},
+        {"Metric": "Parameters / Horizons", "Value": f"{mi['params']:,} params | Horizons: {mi['horizons']}"},
+        {"Metric": "Inference Time", "Value": f"{mi['infer_ms']:.1f} ms" if mi["infer_ms"] > 0 else "Real-time (<50 ms/batch)"},
+        {"Metric": "MAE / RMSE (Gbps)", "Value": f"{fe['mae']} / {fe['rmse']}"},
+        {"Metric": "High-Congestion Precision / Recall / F1", "Value": f"{fe['precision']} / {fe['recall']} / {fe['f1']}"},
+        {"Metric": "3-Class Macro-F1 / Weighted-F1", "Value": f"{fe['macro_f1']} / {fe['weighted_f1']}"},
+    ]
+    st.dataframe(pd.DataFrame(eval_rows), use_container_width=True, hide_index=True)
+with ai_c2:
+    if mi.get("classification_report"):
+        cr_rows = [
+            {"Class": cn, **{k: round(v, 4) if isinstance(v, float) else v for k, v in cv.items()}}
+            for cn, cv in mi["classification_report"].items()
+            if isinstance(cv, dict)
+        ]
+        st.markdown("**Held-Out Congestion Classification Report (Low / Medium / High)**")
+        st.dataframe(pd.DataFrame(cr_rows), use_container_width=True, hide_index=True)
+
+# ---------------------------------------------------------------------------
+# 6. CONTEXTUAL LINEAR ALGEBRA & CHRONOLOGICAL ACTIVITY LOG
+# ---------------------------------------------------------------------------
+with st.expander("Why did the system make this decision? (Linear Algebra & Graph Theory)", expanded=False):
+    if st.checkbox("Compute & Display Matrices (A, D, L, Eigenvalues, Fiedler v₂, SVD & L_k + S)", value=False):
+        math_ctx = compute_contextual_math(state)
+        lap = math_ctx["laplacian"]
+        svd_r = math_ctx["svd"]
+        L_mat = lap["laplacian"]
+        D_mat = L_mat + lap["adjacency"]
+        v2_vec = lap["fiedler_vector"]
+        st.markdown(
+            f"- **Used directly in routing:** Residual-weighted Adjacency $A$, Degree $D$, and Graph Laplacian $L = D - A$ ({L_mat.shape[0]}×{L_mat.shape[1]}, symmetry error `{np.max(np.abs(L_mat - L_mat.T)):.1e}`, row-sum `{np.max(np.abs(L_mat.sum(axis=1))):.1e}`), yielding **Fiedler $\\lambda_2 = {lap['fiedler_value']:.4f}$**.\n"
+            f"- **Spectral routing sensitivity:** $(v_{{2,u}} - v_{{2,v}})^2$ scales the spectral term $\\gamma \\cdot S(e)$ to shift WCMP weights away from fragile cut edges.\n"
+            f"- **Supplementary SVD & Low-Rank + Sparse ($T = U\\Sigma V^T = L_k + S$):** Rank-{state['svd_rank']} retains **{svd_r['top_k_energy_pct']:.1f}%** of traffic variance (RMSE `{svd_r['recon_rmse']:.3f}`)."
+        )
+        mc1, mc2, mc3 = st.columns(3)
+        with mc1:
+            st.plotly_chart(go.Figure(go.Heatmap(z=lap["adjacency"], x=lap["node_order"], y=lap["node_order"], colorscale="Blues")).update_layout(title="Adjacency Matrix A", height=250, **PLOT_LAYOUT), use_container_width=True)
+        with mc2:
+            st.plotly_chart(go.Figure(go.Heatmap(z=D_mat, x=lap["node_order"], y=lap["node_order"], colorscale="Greens")).update_layout(title="Degree Matrix D", height=250, **PLOT_LAYOUT), use_container_width=True)
+        with mc3:
+            st.plotly_chart(go.Figure(go.Heatmap(z=L_mat, x=lap["node_order"], y=lap["node_order"], colorscale="RdBu_r")).update_layout(title="Graph Laplacian L = D - A", height=250, **PLOT_LAYOUT), use_container_width=True)
+        mc4, mc5 = st.columns(2)
+        with mc4:
+            st.plotly_chart(go.Figure(go.Bar(x=[f"λ{i+1}" for i in range(len(lap["eigenvalues"]))], y=lap["eigenvalues"], marker_color=["#15803D" if i == 1 else "#1D4ED8" for i in range(len(lap["eigenvalues"]))])).update_layout(title="Laplacian Eigenvalues (λ₂ Highlighted)", height=240, **PLOT_LAYOUT), use_container_width=True)
+        with mc5:
+            st.plotly_chart(go.Figure(go.Bar(x=lap["node_order"], y=v2_vec, marker_color="#0284C7")).update_layout(title="Fiedler Vector v₂ Components", height=240, **PLOT_LAYOUT), use_container_width=True)
+
+with st.expander("Research Evaluation & Phase 4 Validated Benchmarks (Historical Multi-Seed Results)", expanded=False):
+    p4 = load_phase4_research_results()
+    if p4["available"]:
+        st.caption(f"Loaded validated Phase 4 artifacts from `{p4['directory']}` (distinct from live session metrics above).")
+        if p4["missing"]:
+            st.warning(f"Missing Phase 4 files: {', '.join(p4['missing'])}")
+        p4_data = p4["data"]
+        if "forecasting" in p4_data and "classification" in p4_data:
+            fc_p4 = p4_data["forecasting"]
+            cl_p4 = p4_data["classification"]
+            st.markdown(
+                f"**Forecasting & Classification ({fc_p4.get('dataset', 'Alibaba GPU v2026')}):** "
+                f"Model `{fc_p4.get('model')}` | H=1 RX MAE `{fc_p4['tcn_gru_mha']['h1_rx']['mae']}` | "
+                f"High-Class Recall `{cl_p4['tcn_gru_mha']['High']['recall']:.4f}` | "
+                f"High PR-AUC `{cl_p4['high_class_pr_auc']}` | Macro-F1 `{cl_p4['tcn_gru_mha']['macro avg']['f1-score']:.4f}`"
+            )
+        if "ablation" in p4_data:
+            st.markdown("**Phase 4 Flow-Level 5-Seed Ablation (Mean ± 95% CI, Seeds: 42, 101, 202, 303, 404)**")
+            ab_rows = [
+                {
+                    "Strategy": r["strategy"],
+                    "Delivered (Gbps)": f"{r['delivered_gbps']['mean']} ± {r['delivered_gbps']['ci95']}",
+                    "Drop Rate (%)": f"{r['drop_rate']['mean']} ± {r['drop_rate']['ci95']}",
+                    "p95 Lat (ms)": f"{r['p95_lat']['mean']} ± {r['p95_lat']['ci95']}",
+                    "Flow Jain": r["flow_jain"]["mean"],
+                    "SLA (%)": r["sla_pct"]["mean"],
+                }
+                for r in p4_data["ablation"].get("ablation_flow", [])
+            ]
+            st.dataframe(pd.DataFrame(ab_rows), use_container_width=True, hide_index=True)
+        if "degradation" in p4_data:
+            st.markdown("**Phase 4 Silent Degradation Detection (8 Scenarios)**")
+            st.dataframe(pd.DataFrame(p4_data["degradation"]), use_container_width=True, hide_index=True)
+    else:
+        st.info("No Phase 4 benchmark outputs found under `artifacts/research/phase4/`. Run `python -m src.phase4_validation` to generate them.")
+
+    st.caption("On-demand live 5-seed benchmark:")
+    if st.button("Run Live 5-Seed Statistical Benchmark & 2×2 Ablation"):
+        ms_summary, ms_ablation = _cached_research_benchmark(scenario, state["topology_preset"], alpha, beta, gamma)
+        cols_ms = ["Routing Strategy", "Peak Util (%)", "p95 Delay (ms)", "Drop Rate (%)", "FCT (ms)", "Throughput (Gbps)", "Fiedler λ₂", "p-val (vs Proposed)"]
+        st.dataframe(pd.DataFrame(ms_summary)[cols_ms], use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(ms_ablation), use_container_width=True, hide_index=True)
 
     st.markdown("**OpenFlow 1.3 `OFPGT_SELECT` WCMP Group Table Export**")
-    of_policy = st.selectbox("Policy Ruleset", ALL_STRATEGIES, index=len(ALL_STRATEGIES) - 1)
-    rules_obj = openflow_rules_map.get(of_policy, {})
-    rules_json = json.dumps(rules_obj, indent=2)
-    st.download_button(
-        label=f"⬇️ Download OpenFlow WCMP JSON ({of_policy})",
-        data=rules_json,
-        file_name=f"openflow_wcmp_{of_policy.lower().replace(' ', '_').replace('(', '').replace(')', '')}.json",
-        mime="application/json",
-    )
-    st.code(rules_json, language="json")
+    if st.checkbox("Generate OpenFlow 1.3 WCMP JSON", value=False):
+        of_strat = st.selectbox("Strategy Ruleset", ALL_STRATEGIES, index=len(ALL_STRATEGIES) - 1)
+        of_json = json.dumps(export_openflow_rules(state, of_strat), indent=2)
+        st.download_button("⬇️ Download OpenFlow WCMP JSON", data=of_json, file_name="openflow_wcmp_rules.json", mime="application/json")
+        st.code(of_json, language="json")
+
+with st.expander("Secondary Validation: Mininet / Open vSwitch / os-ken OpenFlow 1.3 SDN Testbed", expanded=False):
+    sdn_st = get_sdn_validation_status()
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("SDN Environment", sdn_st["live_status"])
+    s2.metric("Testbed Topology", sdn_st["topology"])
+    s3.metric("OpenFlow Version", f"OF {sdn_st['openflow_version']}")
+    s4.metric("Controller (os-ken)", "Installed" if sdn_st["osken_available"] else "Pending WSL2/Ubuntu")
+    if sdn_st["active_policy"]:
+        st.caption(f"Last exported SDN WCMP policy: `{sdn_st['active_policy'].get('active_policy')}`")
+    if sdn_st["recorded_results"]:
+        st.markdown("**Recorded Mininet/OVS Experiment Results**")
+        st.json(sdn_st["recorded_results"])
+    else:
+        st.info("No live Mininet/OVS experiment results recorded yet. Provision Ubuntu 22.04/24.04 or WSL2 per `sdn_emulation/README_WSL2.md` and run `sudo python3 -m sdn_emulation.run_experiment`.")
+
+with st.expander("System Activity & Chronological Event Log", expanded=True):
+    log_df = pd.DataFrame(list(reversed(state["event_log"][-25:])))
+    st.dataframe(log_df, use_container_width=True, hide_index=True, height=200)

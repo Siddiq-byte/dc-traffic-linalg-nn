@@ -1,0 +1,135 @@
+{
+  "controller": "Ryu-SDN-Spectral-Optimizer",
+  "openflow_version": "1.3",
+  "active_policy": "Predictive + Spectral (Proposed)",
+  "wcmp_groups": [
+    {
+      "dpid": "0000000000000001",
+      "switch": "TOR-0",
+      "group_id": 100,
+      "type": "OFPGT_SELECT",
+      "buckets": [
+        {
+          "bucket_id": 0,
+          "watch_port": 1,
+          "target_spine": "SPN-0",
+          "weight": 50,
+          "actions": [
+            {
+              "type": "OUTPUT",
+              "port": 1
+            }
+          ]
+        },
+        {
+          "bucket_id": 1,
+          "watch_port": 2,
+          "target_spine": "SPN-1",
+          "weight": 50,
+          "actions": [
+            {
+              "type": "OUTPUT",
+              "port": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "dpid": "0000000000000002",
+      "switch": "TOR-1",
+      "group_id": 101,
+      "type": "OFPGT_SELECT",
+      "buckets": [
+        {
+          "bucket_id": 0,
+          "watch_port": 1,
+          "target_spine": "SPN-0",
+          "weight": 50,
+          "actions": [
+            {
+              "type": "OUTPUT",
+              "port": 1
+            }
+          ]
+        },
+        {
+          "bucket_id": 1,
+          "watch_port": 2,
+          "target_spine": "SPN-1",
+          "weight": 50,
+          "actions": [
+            {
+              "type": "OUTPUT",
+              "port": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "dpid": "0000000000000003",
+      "switch": "TOR-2",
+      "group_id": 102,
+      "type": "OFPGT_SELECT",
+      "buckets": [
+        {
+          "bucket_id": 0,
+          "watch_port": 1,
+          "target_spine": "SPN-0",
+          "weight": 50,
+          "actions": [
+            {
+              "type": "OUTPUT",
+              "port": 1
+            }
+          ]
+        },
+        {
+          "bucket_id": 1,
+          "watch_port": 2,
+          "target_spine": "SPN-1",
+          "weight": 50,
+          "actions": [
+            {
+              "type": "OUTPUT",
+              "port": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "dpid": "0000000000000004",
+      "switch": "TOR-3",
+      "group_id": 103,
+      "type": "OFPGT_SELECT",
+      "buckets": [
+        {
+          "bucket_id": 0,
+          "watch_port": 1,
+          "target_spine": "SPN-0",
+          "weight": 50,
+          "actions": [
+            {
+              "type": "OUTPUT",
+              "port": 1
+            }
+          ]
+        },
+        {
+          "bucket_id": 1,
+          "watch_port": 2,
+          "target_spine": "SPN-1",
+          "weight": 50,
+          "actions": [
+            {
+              "type": "OUTPUT",
+              "port": 2
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

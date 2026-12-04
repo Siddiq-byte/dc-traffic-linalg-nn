@@ -30,18 +30,22 @@ def compute_link_qos(
     active_mask: np.ndarray | None = None,
     prev_queues: np.ndarray | None = None,
     buffer_cap_gbps: float = 25.0,
+    physical_cap_scale: np.ndarray | None = None,
 ) -> dict:
     """
     Compute stateful data-center QoS metrics (inputs in Gbps, delays in ms):
-    - Stateful switch queue backlog Q_e(t) = clip(Q_e(t-1) + (load - cap), 0, buffer_cap)
-    - Packet drops when load + prev_queue > cap + buffer_cap
-    - p95 queueing delay (ms), FCT (ms), effective delivered throughput (Gbps)
+    - Stateful switch queue backlog Q_e(t) = clip(Q_e(t-1) + (load - phys_cap), 0, buffer_cap)
+    - Packet drops when load + prev_queue > phys_cap + buffer_cap
+    - Controller-visible `util_pct` is ALWAYS computed against nominal `capacities`
+      so hidden `physical_cap_scale` never leaks into port-counter utilisation.
     """
     n = len(loads)
     utils = np.zeros(n, dtype=np.float64)
     delays = np.zeros(n, dtype=np.float64)
+    q_delays = np.zeros(n, dtype=np.float64)
     dropped = np.zeros(n, dtype=np.float64)
     delivered = np.zeros(n, dtype=np.float64)
+    loss_rates = np.zeros(n, dtype=np.float64)
     next_queues = np.zeros(n, dtype=np.float64)
     q_prev = prev_queues if prev_queues is not None else np.zeros(n, dtype=np.float64)
 
@@ -49,33 +53,41 @@ def compute_link_qos(
         if active_mask is not None and not bool(active_mask[i]):
             utils[i] = 100.0
             delays[i] = 12.0
+            q_delays[i] = 0.0
             dropped[i] = float(loads[i]) + float(q_prev[i])
             delivered[i] = 0.0
+            loss_rates[i] = 1.0 if dropped[i] > 1e-6 else 0.0
             next_queues[i] = 0.0
             continue
 
-        cap = max(float(capacities[i]), 1e-6)
+        nom_cap = max(float(capacities[i]), 1e-6)
+        scale_i = max(float(physical_cap_scale[i]), 0.05) if physical_cap_scale is not None else 1.0
+        phys_cap = max(nom_cap * scale_i, 1e-6)
+
         ld = max(float(loads[i]), 0.0)
         total_demand = ld + float(q_prev[i])
-        u = total_demand / cap
-        utils[i] = u * 100.0
+        # Observable port-counter utilisation uses nominal capacity only
+        utils[i] = (total_demand / nom_cap) * 100.0
 
-        if total_demand > cap:
-            excess = total_demand - cap
+        u_phys = total_demand / phys_cap
+        if total_demand > phys_cap:
+            excess = total_demand - phys_cap
             if excess > buffer_cap_gbps:
                 dropped[i] = excess - buffer_cap_gbps
                 next_queues[i] = buffer_cap_gbps
             else:
                 dropped[i] = 0.0
                 next_queues[i] = excess
-            delivered[i] = cap
+            delivered[i] = phys_cap
         else:
             dropped[i] = 0.0
             next_queues[i] = 0.0
             delivered[i] = total_demand
 
-        eff_u = min(u, 0.965)
-        q_delay_ms = (next_queues[i] / cap) * 1.45
+        loss_rates[i] = dropped[i] / total_demand if total_demand > 1e-6 else 0.0
+        eff_u = min(u_phys, 0.965)
+        q_delay_ms = (next_queues[i] / phys_cap) * 1.45
+        q_delays[i] = q_delay_ms
         delays[i] = float(base_delays[i]) / (1.0 - eff_u) + q_delay_ms
 
     total_offered = float(np.sum(loads))
@@ -91,10 +103,16 @@ def compute_link_qos(
         "peak_util_pct": float(np.max(utils)) if n > 0 else 0.0,
         "mean_util_pct": float(np.mean(utils)) if n > 0 else 0.0,
         "p95_delay_ms": p95_delay,
+        "mean_delay_ms": mean_delay,
         "fct_ms": fct_ms,
         "drop_rate_pct": drop_rate_pct,
         "throughput_gbps": float(np.sum(delivered)),
         "next_queues": next_queues,
+        "link_delays_ms": delays,
+        "link_queue_delays_ms": q_delays,
+        "link_dropped_gbps": dropped,
+        "link_delivered_gbps": delivered,
+        "link_loss_rates": loss_rates,
     }
 
 
@@ -196,6 +214,118 @@ def _hash_bucket(i: int, j: int, count: int) -> int:
     return zlib.crc32(f"flow:{i}->{j}:tcp".encode("utf-8")) % count
 
 
+def build_active_graph_view(G: nx.DiGraph) -> tuple[nx.DiGraph, tuple[tuple[str, str], ...]]:
+    """
+    Return an active-only graph view via networkx.restricted_view excluding all
+    inactive edges, paired with a deterministic sorted tuple of failed edges.
+    """
+    down_edges = tuple(
+        sorted((u, v) for u, v, d in G.edges(data=True) if not d.get("active", True))
+    )
+    if not down_edges:
+        return G, ()
+    return nx.restricted_view(G, [], down_edges), down_edges
+
+
+def active_shortest_paths(
+    G_active: nx.DiGraph, src: str, dst: str, max_paths: int = 4
+) -> list[list[str]]:
+    """Return deterministically ordered shortest paths on the active graph view."""
+    try:
+        raw = [list(p) for p in nx.all_shortest_paths(G_active, src, dst)]
+        raw.sort(key=lambda p: tuple(p))
+        return raw[:max_paths]
+    except (nx.NetworkXNoPath, nx.NodeNotFound):
+        return []
+
+
+def compute_projected_utilisation(
+    path: list[str],
+    demand: float,
+    current_loads: np.ndarray,
+    capacities: np.ndarray,
+    edge_to_idx: dict[tuple[str, str], int],
+) -> dict[int, float]:
+    """Compute projected_utilisation[e] = (current_load[e] + demand) / cap[e] for path edges."""
+    proj: dict[int, float] = {}
+    for k in range(len(path) - 1):
+        ei = edge_to_idx.get((path[k], path[k + 1]))
+        if ei is None:
+            return {}
+        cap = max(float(capacities[ei]), 1e-6)
+        proj[ei] = (float(current_loads[ei]) + float(demand)) / cap
+    return proj
+
+
+def residual_dijkstra_path(
+    G_active: nx.DiGraph,
+    src: str,
+    dst: str,
+    demand: float,
+    current_loads: np.ndarray,
+    capacities: np.ndarray,
+    edge_to_idx: dict[tuple[str, str], int],
+    max_util: float = 1.0,
+) -> list[str] | None:
+    """
+    Find a shortest active path where every edge satisfies
+    (current_load[e] + demand) / capacity[e] <= max_util.
+    """
+    def _cap_weight(u: str, v: str, d: dict) -> float | None:
+        ei = edge_to_idx.get((u, v))
+        if ei is None or not d.get("active", True):
+            return None
+        cap = max(float(capacities[ei]), 1e-6)
+        if (float(current_loads[ei]) + float(demand)) / cap > max_util + 1e-9:
+            return None
+        return float(d.get("base_delay", 0.08))
+
+    try:
+        return list(nx.shortest_path(G_active, src, dst, weight=_cap_weight))
+    except (nx.NetworkXNoPath, nx.NodeNotFound):
+        return None
+
+
+def select_capacity_feasible_path(
+    G_active: nx.DiGraph,
+    src: str,
+    dst: str,
+    demand: float,
+    current_loads: np.ndarray,
+    capacities: np.ndarray,
+    edge_to_idx: dict[tuple[str, str], int],
+    candidate_paths: list[list[str]] | None = None,
+    max_util: float = 1.0,
+) -> dict:
+    """
+    Select a deterministic, capacity-feasible path on G_active.
+    Falls back to residual_dijkstra_path if candidate_paths saturate.
+    Returns explicit status ('ok', 'residual_dijkstra', 'unreachable', 'no_feasible_path').
+    """
+    cands = candidate_paths if candidate_paths is not None else active_shortest_paths(G_active, src, dst)
+    if not cands:
+        res_p = residual_dijkstra_path(G_active, src, dst, demand, current_loads, capacities, edge_to_idx, max_util=max_util)
+        if res_p is None:
+            any_active = active_shortest_paths(G_active, src, dst, max_paths=1)
+            if not any_active:
+                return {"path": None, "feasible": False, "status": "unreachable", "max_projected_util": float("inf")}
+            return {"path": None, "feasible": False, "status": "no_feasible_path", "max_projected_util": float("inf")}
+        proj = compute_projected_utilisation(res_p, demand, current_loads, capacities, edge_to_idx)
+        return {"path": res_p, "feasible": True, "status": "residual_dijkstra", "max_projected_util": max(proj.values(), default=0.0)}
+
+    for p in sorted(cands, key=lambda x: tuple(x)):
+        proj = compute_projected_utilisation(p, demand, current_loads, capacities, edge_to_idx)
+        if proj and max(proj.values()) <= max_util + 1e-9:
+            return {"path": p, "feasible": True, "status": "ok", "max_projected_util": max(proj.values())}
+
+    res_p = residual_dijkstra_path(G_active, src, dst, demand, current_loads, capacities, edge_to_idx, max_util=max_util)
+    if res_p is not None:
+        proj = compute_projected_utilisation(res_p, demand, current_loads, capacities, edge_to_idx)
+        return {"path": res_p, "feasible": True, "status": "residual_dijkstra", "max_projected_util": max(proj.values(), default=0.0)}
+
+    return {"path": None, "feasible": False, "status": "no_feasible_path", "max_projected_util": float("inf")}
+
+
 def route_od_with_strategy(
     G: nx.DiGraph,
     hosts: list[str],
@@ -209,13 +339,22 @@ def route_od_with_strategy(
     path_cache: dict | None = None,
     compute_spectrum: bool = True,
     prev_queues: np.ndarray | None = None,
+    enforce_capacity_strict: bool = False,
+    max_link_util: float = 1.0,
+    telemetry_penalties: np.ndarray | None = None,
+    physical_cap_scale: np.ndarray | None = None,
 ) -> dict:
-    """Route an OD matrix (Gbps) under one of the 6 strategies and return QoS + Fiedler lambda_2."""
+    """Route an OD matrix (Gbps) over the active graph view and return QoS + Fiedler lambda_2."""
     edges = list(G.edges(data=True))
     edge_pairs = [(u, v) for u, v, _ in edges]
     edge_to_idx = {pair: idx for idx, pair in enumerate(edge_pairs)}
+    caps = np.array([float(d["capacity"]) for _, _, d in edges], dtype=np.float64)
+    delays = np.array([float(d["base_delay"]) for _, _, d in edges], dtype=np.float64)
+    active = np.array([bool(d.get("active", True)) for _, _, d in edges], dtype=bool)
     loads = np.zeros(len(edge_pairs), dtype=np.float64)
-    p_cache = path_cache or precompute_shortest_paths(G, hosts)
+
+    G_active, down_key = build_active_graph_view(G)
+    p_cache = path_cache or precompute_shortest_paths(G_active, hosts)
 
     use_pred = strategy in ("Predictive (Ablation)", "Predictive + Spectral (Proposed)")
     use_spectral = "Spectral" in strategy
@@ -267,15 +406,68 @@ def route_od_with_strategy(
                 beta=beta,
                 gamma=gamma,
             )
+            if telemetry_penalties is not None and d.get("active", True):
+                edge_costs[idx] += max(0.0, float(telemetry_penalties[idx]))
 
-    for (i, j), cands in p_cache.items():
+    unreachable_pairs: list[tuple[str, str]] = []
+    capacity_constrained_pairs: list[tuple[str, str]] = []
+    unreachable_demand_gbps = 0.0
+    blocked_demand_gbps = 0.0
+    fallback_used_count = 0
+
+    for (i, j) in sorted(p_cache.keys()):
         demand = float(od_matrix[i, j])
-        if demand <= 1e-6 or not cands:
+        if demand <= 1e-6:
             continue
 
+        raw_cands = p_cache.get((i, j), [])
+        # Filter out any cached path containing a failed edge
+        cands = [
+            p for p in raw_cands
+            if all(
+                (ei := edge_to_idx.get((p[k], p[k + 1]))) is not None and bool(active[ei])
+                for k in range(len(p) - 1)
+            )
+        ]
+        if down_key and not cands:
+            cands = active_shortest_paths(G_active, hosts[i], hosts[j])
+
+        if not cands:
+            unreachable_pairs.append((hosts[i], hosts[j]))
+            unreachable_demand_gbps += demand
+            continue
+
+        cands = sorted(cands, key=lambda x: tuple(x))
+
+        # Check capacity feasibility & trigger residual Dijkstra fallback when saturated
+        any_cand_feasible = any(
+            (proj := compute_projected_utilisation(p, demand, loads, caps, edge_to_idx))
+            and max(proj.values()) <= max_link_util + 1e-9
+            for p in cands
+        )
+        if not any_cand_feasible:
+            res_p = residual_dijkstra_path(
+                G_active, hosts[i], hosts[j], demand, loads, caps, edge_to_idx, max_util=max_link_util
+            )
+            if res_p is not None and res_p not in cands:
+                cands.append(res_p)
+                fallback_used_count += 1
+            elif res_p is None:
+                capacity_constrained_pairs.append((hosts[i], hosts[j]))
+                if enforce_capacity_strict:
+                    blocked_demand_gbps += demand
+                    continue
+
         if strategy == "Shortest-Path":
-            chosen = [cands[0]]
-            shares = [demand]
+            if enforce_capacity_strict:
+                sel = select_capacity_feasible_path(
+                    G_active, hosts[i], hosts[j], demand, loads, caps, edge_to_idx, candidate_paths=cands, max_util=max_link_util
+                )
+                chosen = [sel["path"]] if sel["path"] is not None else []
+                shares = [demand] if sel["path"] is not None else []
+            else:
+                chosen = [cands[0]]
+                shares = [demand]
         elif strategy in ("ECMP (5-Tuple Hash)", "ECMP"):
             pick = _hash_bucket(i, j, len(cands))
             chosen = [cands[pick]]
@@ -303,21 +495,28 @@ def route_od_with_strategy(
         for p, sh in zip(chosen, shares):
             for k in range(len(p) - 1):
                 ei = edge_to_idx.get((p[k], p[k + 1]))
-                if ei is not None:
+                if ei is not None and bool(active[ei]):
                     loads[ei] += sh
 
-    caps = np.array([float(d["capacity"]) for _, _, d in edges])
-    delays = np.array([float(d["base_delay"]) for _, _, d in edges])
-    active = np.array([bool(d.get("active", True)) for _, _, d in edges])
-    qos = compute_link_qos(loads, caps, delays, active_mask=active, prev_queues=prev_queues)
+    qos = compute_link_qos(
+        loads,
+        caps,
+        delays,
+        active_mask=active,
+        prev_queues=prev_queues,
+        physical_cap_scale=physical_cap_scale,
+    )
 
     fiedler = 0.0
     eigs = np.zeros(5)
     if compute_spectrum:
         G_tmp = G.copy()
         for idx, (_, _, d) in enumerate(G_tmp.edges(data=True)):
-            cap = max(float(d["capacity"]), 1e-6)
-            d["residual_weight"] = max((cap - loads[idx]) / cap, 0.04)
+            if not d.get("active", True):
+                d["residual_weight"] = 0.001
+            else:
+                cap = max(float(d["capacity"]), 1e-6)
+                d["residual_weight"] = max((cap - loads[idx]) / cap, 0.04)
         spec = compute_laplacian_spectrum(G_tmp, weight_attr="residual_weight")
         fiedler = spec["fiedler_value"]
         eigs = spec["eigenvalues"]
@@ -328,6 +527,12 @@ def route_od_with_strategy(
         "edge_costs": edge_costs,
         "fiedler_lambda2": fiedler,
         "eigenvalues": eigs,
+        "unreachable_pairs": unreachable_pairs,
+        "unreachable_demand_gbps": round(unreachable_demand_gbps, 3),
+        "capacity_constrained_pairs": capacity_constrained_pairs,
+        "blocked_demand_gbps": round(blocked_demand_gbps, 3),
+        "fallback_used_count": fallback_used_count,
+        "down_edges": down_key,
         **qos,
     }
 
