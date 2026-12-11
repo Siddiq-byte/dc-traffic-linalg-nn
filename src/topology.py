@@ -27,6 +27,16 @@ FABRIC_PRESETS: dict[str, FabricConfig] = {
         core_trunk_gbps=400.0,
         base_delay_ms=0.08,
     ),
+    "Pod-16H": FabricConfig(
+        name="Pod-16H (16H · 8L · 4S Hyperscale NOC)",
+        num_spines=4,
+        num_leaves=8,
+        hosts_per_leaf=2,
+        host_leaf_gbps=100.0,
+        leaf_spine_gbps=100.0,
+        core_trunk_gbps=400.0,
+        base_delay_ms=0.08,
+    ),
     "Cluster-32H": FabricConfig(
         name="Cluster-32H (Mid-Scale Clos)",
         num_spines=4,

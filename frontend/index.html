@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AETHER-NOC · Hyperscale AI Data Centre & Spectral Routing Command Center</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- LEFT NAVIGATION DOCK -->
+    <aside class="nav-dock">
+      <div class="brand">
+        <div class="brand-logo">λ₂</div>
+        <div>
+          <div class="brand-name">AETHER NOC</div>
+          <div class="brand-sub">AI · SPECTRAL · SDN</div>
+        </div>
+      </div>
+
+      <nav class="nav-links" id="navLinks">
+        <button class="nav-btn active" data-view="view-fabric">
+          <span class="nav-ico">◈</span>
+          <span>Fabric Digital Twin</span>
+          <span class="nav-tag live">60FPS</span>
+        </button>
+        <button class="nav-btn" data-view="view-telemetry">
+          <span class="nav-ico">∿</span>
+          <span>Live 6-Graph Telemetry</span>
+        </button>
+        <button class="nav-btn" data-view="view-math">
+          <span class="nav-ico">∑</span>
+          <span>Linear Algebra Engine</span>
+          <span class="nav-tag">L=D-A</span>
+        </button>
+        <button class="nav-btn" data-view="view-ai">
+          <span class="nav-ico">⬡</span>
+          <span>AI Forecaster Brain</span>
+          <span class="nav-tag">KERAS</span>
+        </button>
+        <button class="nav-btn" data-view="view-realworld">
+          <span class="nav-ico">◎</span>
+          <span>Real-World &amp; ROI Studio</span>
+          <span class="nav-tag hot">DEMO</span>
+        </button>
+        <button class="nav-btn" data-view="view-cli">
+          <span class="nav-ico">⌘</span>
+          <span>OpenFlow CLI &amp; Reports</span>
+        </button>
+      </nav>
+
+      <div class="dock-section">
+        <div class="dock-lbl">FABRIC TOPOLOGY</div>
+        <select id="selDataset" class="dock-select">
+          <option value="Alibaba Cluster Trace GPU v2026 (Real Server RX/TX)">Alibaba GPU v2026 (Real)</option>
+          <option value="Synthetic Clos Traffic (Controlled Experiments)">Synthetic Clos Lab</option>
+        </select>
+        <select id="selTopology" class="dock-select">
+          <option value="Pod-16H" selected>Pod-16H (16H · 8L · 4S)</option>
+          <option value="Pod-8H">Pod-8H (8H · 4L · 2S)</option>
+          <option value="Cluster-32H">Cluster-32H (32H · 8L · 4S)</option>
+        </select>
+        <select id="selScenario" class="dock-select">
+          <option value="Link Failure" selected>Workload: Link Failure</option>
+          <option value="Bursty">Workload: Bursty Waves</option>
+          <option value="Incast">Workload: Many-to-One Incast</option>
+          <option value="Hotspot">Workload: Rack Hotspot</option>
+          <option value="Normal">Workload: Normal Uniform</option>
+        </select>
+        <button id="btnApplyConfig" class="btn btn-primary full-w">Rebuild Fabric</button>
+      </div>
+
+      <div class="dock-section">
+        <div class="dock-lbl">COST WEIGHTS C(e)</div>
+        <div class="slider-row"><span>α Util</span><strong id="valAlpha">0.55</strong></div>
+        <input type="range" id="rngAlpha" min="0.10" max="1.00" step="0.05" value="0.55" />
+        <div class="slider-row"><span>β Delay</span><strong id="valBeta">0.30</strong></div>
+        <input type="range" id="rngBeta" min="0.05" max="0.80" step="0.05" value="0.30" />
+        <div class="slider-row"><span>γ Spectral λ₂</span><strong id="valGamma">0.20</strong></div>
+        <input type="range" id="rngGamma" min="0.00" max="0.60" step="0.05" value="0.20" />
+        <div class="slider-row"><span>Traffic Mult</span><strong id="valIntensity">1.0×</strong></div>
+        <input type="range" id="rngIntensity" min="0.5" max="2.0" step="0.1" value="1.0" />
+      </div>
+
+      <div class="dock-footer">
+        <div class="sys-dot-row"><span class="pulse-dot" id="connDot"></span><span id="connStatus">Python Engine Linked</span></div>
+        <div class="sys-meta" id="fpsReadout">60 FPS · Step 0/45</div>
+      </div>
+    </aside>
+
+    <!-- MAIN WORKSPACE -->
+    <div class="main-col">
+      <!-- TOP MISSION COMMAND BAR -->
+      <header class="top-bar">
+        <div class="top-left">
+          <div class="mission-strip">
+            <button id="btnPlayPause" class="btn btn-play">▶ Live Stream</button>
+            <button id="btnStepOnce" class="btn btn-ghost">+1 Step</button>
+            <div class="v-div"></div>
+            <button class="btn btn-mission" data-mission="healthy">Baseline</button>
+            <button class="btn btn-mission warn" data-mission="gray_failure">Mission 1: Gray Failure</button>
+            <button class="btn btn-mission warn" data-mission="incast">Mission 2: Incast Storm</button>
+            <button class="btn btn-mission info" data-mission="cut_trace">Mission 3: Cut + 65G Trace</button>
+          </div>
+        </div>
+        <div class="top-right">
+          <button id="btnAiToggle" class="btn btn-ai active">⚡ AI Spectral WCMP: ON</button>
+          <button id="btnExportReport" class="btn btn-ghost">⬇ Viva Report</button>
+        </div>
+      </header>
+
+      <!-- PLAIN-ENGLISH AI DECISION NARRATOR -->
+      <div class="narrator-strip" id="narratorBox">
+        <span class="narrator-pill">AI NARRATOR</span>
+        <span id="narratorText">Connecting to live Python Spectral SDN Engine...</span>
+      </div>
+
+      <!-- EXECUTIVE KPI STRIP -->
+      <section class="kpi-grid">
+        <div class="kpi-card cyan">
+          <div class="kpi-lbl">DELIVERED THROUGHPUT</div>
+          <div class="kpi-val" id="kpiThroughput">-- Gbps</div>
+          <div class="kpi-sub" id="kpiThroughputSub">vs Static ECMP</div>
+        </div>
+        <div class="kpi-card emerald">
+          <div class="kpi-lbl">PACKET DROP RATE</div>
+          <div class="kpi-val" id="kpiDrops">--%</div>
+          <div class="kpi-sub" id="kpiDropsSub">vs Static ECMP</div>
+        </div>
+        <div class="kpi-card amber">
+          <div class="kpi-lbl">PEAK LINK UTILISATION</div>
+          <div class="kpi-val" id="kpiPeak">--%</div>
+          <div class="kpi-sub" id="kpiPeakSub">vs Static ECMP</div>
+        </div>
+        <div class="kpi-card violet">
+          <div class="kpi-lbl">p95 TAIL LATENCY</div>
+          <div class="kpi-val" id="kpiLatency">-- ms</div>
+          <div class="kpi-sub" id="kpiLatencySub">vs Static ECMP</div>
+        </div>
+        <div class="kpi-card blue">
+          <div class="kpi-lbl">FIEDLER CONNECTIVITY λ₂</div>
+          <div class="kpi-val" id="kpiFiedler">--</div>
+          <div class="kpi-sub" id="kpiFiedlerSub">Graph Laplacian L = D − A</div>
+        </div>
+      </section>
+
+      <!-- VIEWPORT CONTAINER -->
+      <main class="view-container">
+        <!-- ================= VIEW 1: FABRIC DIGITAL TWIN ================= -->
+        <section class="view active" id="view-fabric">
+          <div class="fabric-layout">
+            <div class="fabric-stage-card">
+              <div class="card-hdr">
+                <div class="card-title-grp">
+                  <span class="live-chip">LIVE DIGITAL TWIN</span>
+                  <span id="fabricTitle">Clos Network Fabric</span>
+                  <span class="hint-chip">Click any fiber link to Cut / Restore · Shift+Click to Silent Degrade</span>
+                </div>
+                <div class="card-tools">
+                  <button class="pill-btn active" id="btnViewCompare">Split: ECMP vs Proposed</button>
+                  <button class="pill-btn" id="btnViewSingle">Full Proposed</button>
+                  <button class="pill-btn active" id="btnLabelMode">Labels: Smart</button>
+                  <button class="pill-btn" id="btnResetZoom">Reset View</button>
+                </div>
+              </div>
+              <div class="canvas-stage" id="closStage">
+                <canvas id="closCanvas"></canvas>
+                <div class="canvas-tooltip" id="closTooltip"></div>
+              </div>
+              <div class="wcmp-footer">
+                <span class="wcmp-lbl">LIVE SPINE WCMP SPLIT:</span>
+                <div class="wcmp-track" id="wcmpTrack"></div>
+                <span class="wcmp-readout" id="wcmpReadout">--</span>
+              </div>
+            </div>
+
+            <!-- RIGHT INSPECTOR & FAULT PANEL -->
+            <div class="inspector-col">
+              <div class="panel-card">
+                <div class="panel-hdr">LINK IMPAIRMENT &amp; TELEMETRY</div>
+                <select id="selInspectLink" class="ctrl-select"></select>
+                <div class="tel-grid" id="linkTelGrid"></div>
+                <div class="btn-grid-2">
+                  <button id="btnCutLink" class="btn btn-danger">✕ Cut Link</button>
+                  <button id="btnRestoreLink" class="btn btn-emerald">↺ Restore</button>
+                  <button id="btnDegradeLink" class="btn btn-amber">⚠ Silent Degrade</button>
+                  <button id="btnCapReduce" class="btn btn-ghost">↘ Cap -60%</button>
+                </div>
+              </div>
+
+              <div class="panel-card">
+                <div class="panel-hdr">CUSTOM ELEPHANT FLOW TRACER</div>
+                <div class="flow-row">
+                  <select id="selFlowSrc" class="ctrl-select"></select>
+                  <span class="flow-arr">→</span>
+                  <select id="selFlowDst" class="ctrl-select"></select>
+                </div>
+                <div class="slider-row"><span>Demand</span><strong id="valFlowGbps">65 Gbps</strong></div>
+                <input type="range" id="rngFlowGbps" min="15" max="95" step="5" value="65" />
+                <div class="btn-grid-2">
+                  <button id="btnInjectFlow" class="btn btn-primary">Trace Flow</button>
+                  <button id="btnClearFlow" class="btn btn-ghost">Clear Trace</button>
+                </div>
+                <div class="trace-readout" id="traceReadout">No active custom OD path trace.</div>
+              </div>
+
+              <div class="panel-card grow">
+                <div class="panel-hdr">LIVE NOC EVENT STREAM</div>
+                <div class="event-feed" id="eventFeed"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= VIEW 2: 6-GRAPH TELEMETRY ================= -->
+        <section class="view" id="view-telemetry">
+          <div class="decision-banner" id="decisionBanner">
+            Run a simulation step or mission to view live ECMP vs. Proposed routing justifications.
+          </div>
+          <div class="charts-grid-6">
+            <div class="chart-card"><div class="chart-title">1. Actual vs. AI Predicted Traffic (RX &amp; TX)</div><canvas id="chTraffic"></canvas></div>
+            <div class="chart-card"><div class="chart-title">2. Peak Link Utilisation: ECMP vs. Proposed (%)</div><canvas id="chPeakUtil"></canvas></div>
+            <div class="chart-card"><div class="chart-title">3. Congestion Severity Event Count</div><canvas id="chCongestion"></canvas></div>
+            <div class="chart-card"><div class="chart-title">4. Delivered Fabric Throughput (Gbps)</div><canvas id="chThroughput"></canvas></div>
+            <div class="chart-card"><div class="chart-title">5. Packet Drops (%) &amp; p95 Tail Latency (ms)</div><canvas id="chDropsLat"></canvas></div>
+            <div class="chart-card"><div class="chart-title">6. Adaptive Spine WCMP Traffic Share (%)</div><canvas id="chWcmpShare"></canvas></div>
+          </div>
+        </section>
+
+        <!-- ================= VIEW 3: LINEAR ALGEBRA ENGINE ================= -->
+        <section class="view" id="view-math">
+          <div class="math-kpi-row">
+            <div class="mini-kpi"><span>Laplacian Order</span><strong id="mOrder">--</strong></div>
+            <div class="mini-kpi"><span>Fiedler Value λ₂</span><strong id="mLambda2">--</strong></div>
+            <div class="mini-kpi"><span>Symmetry / Row-Sum Err</span><strong id="mErr">--</strong></div>
+            <div class="mini-kpi"><span>SVD Rank-k Energy</span><strong id="mSvdEnergy">--</strong></div>
+            <div class="mini-kpi"><span>SVD Recon RMSE</span><strong id="mSvdRmse">--</strong></div>
+          </div>
+          <div class="math-formula-bar">
+            <strong>Live Spectral Formulation:</strong>
+            <code>L = D − A</code> (residual-weighted) &nbsp;·&nbsp;
+            <code>C(e) = 1 + α·Û² + β·D(e) + γ·S(v₂)</code> where <code>S(u,v) ∝ (v₂,u − v₂,v)²</code> &nbsp;·&nbsp;
+            <code>T = UΣVᵀ = Lₖ + S</code> (Low-Rank Trend + Sparse Burst Anomaly)
+          </div>
+          <div class="charts-grid-6">
+            <div class="chart-card"><div class="chart-title">Weighted Adjacency Matrix A</div><canvas id="mHeatA"></canvas></div>
+            <div class="chart-card"><div class="chart-title">Degree Matrix D</div><canvas id="mHeatD"></canvas></div>
+            <div class="chart-card"><div class="chart-title">Graph Laplacian L = D − A</div><canvas id="mHeatL"></canvas></div>
+            <div class="chart-card"><div class="chart-title">Laplacian Eigenvalue Spectrum (λ₂ Highlighted)</div><canvas id="mEigBars"></canvas></div>
+            <div class="chart-card"><div class="chart-title">Fiedler Eigenvector v₂ (Spectral Cut Partition)</div><canvas id="mFiedlerVec"></canvas></div>
+            <div class="chart-card"><div class="chart-title">SVD Singular Values σᵢ &amp; Cumulative Energy (%)</div><canvas id="mSvdChart"></canvas></div>
+          </div>
+        </section>
+
+        <!-- ================= VIEW 4: AI FORECASTER BRAIN ================= -->
+        <section class="view" id="view-ai">
+          <div class="ai-pipeline-card" id="aiPipelineCard"></div>
+          <div class="ai-grid">
+            <div class="chart-card tall">
+              <div class="chart-hdr-inline">
+                <div class="chart-title">Multi-Horizon Forecast Inspector (H=1..6)</div>
+                <div class="inline-ctrls">
+                  <select id="selAiServer" class="mini-select"></select>
+                  <select id="selAiChannel" class="mini-select">
+                    <option value="0">RX Channel</option>
+                    <option value="1">TX Channel</option>
+                  </select>
+                  <input type="range" id="rngAiWin" min="0" max="20" value="2" style="width:90px;" />
+                  <span id="lblAiWin" class="mono-tag">Win #2</span>
+                </div>
+              </div>
+              <canvas id="chAiHorizon"></canvas>
+            </div>
+            <div class="chart-card tall">
+              <div class="chart-title">3-Class Congestion Confusion Matrix &amp; Model Scorecard</div>
+              <canvas id="chConfusion"></canvas>
+            </div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-hdr">LIVE PER-LINK AI FORECAST DISPATCH → SDN CONTROLLER ACTIONS</div>
+            <div class="table-wrap" id="aiDispatchTable"></div>
+          </div>
+        </section>
+
+        <!-- ================= VIEW 5: REAL-WORLD & ROI STUDIO ================= -->
+        <section class="view" id="view-realworld">
+          <div class="rw-domain-bar" id="rwDomainBar">
+            <button class="dom-btn active" data-dom="highway">Highway &amp; Bridges (Waze Analogy)</button>
+            <button class="dom-btn" data-dom="wifi">Wi-Fi 7 Campus Mesh (MLO)</button>
+            <button class="dom-btn" data-dom="gpu">AI / LLM GPU Training Racks</button>
+            <button class="dom-btn" data-dom="5g">5G Telecom Backhaul Core</button>
+            <button class="dom-btn" data-dom="gaming">Cloud Gaming &amp; FinTech HFT</button>
+            <div class="dom-right">
+              <button id="btnRwFault" class="btn btn-danger">⚠ Bottleneck / Gray Fail: ON</button>
+              <button id="btnRwSurge" class="btn btn-ghost">⚡ Rush-Hour Surge: OFF</button>
+            </div>
+          </div>
+
+          <div class="rw-stage-card">
+            <canvas id="rwMainCanvas"></canvas>
+            <div class="rw-osc-strip">
+              <div class="rw-osc-hdr">
+                <span>60 FPS LIVE TAIL-LATENCY OSCILLOSCOPE</span>
+                <span id="rwOscReadout">--</span>
+              </div>
+              <canvas id="rwOscCanvas"></canvas>
+            </div>
+          </div>
+
+          <div class="rw-bottom-grid">
+            <div class="panel-card">
+              <div class="panel-hdr">2026 CLOUD COST &amp; SPEED ROI CALCULATOR</div>
+              <div class="roi-controls">
+                <select id="selRoiTier" class="ctrl-select">
+                  <option value="3.50|0.70|H100 SXM">NVIDIA H100 SXM Cluster ($3.50/GPU-hr)</option>
+                  <option value="8.50|1.00|B200 Blackwell">NVIDIA B200 Blackwell ($8.50/GPU-hr)</option>
+                  <option value="1.10|0.35|Cloud Compute">Enterprise Cloud Fleet ($1.10/node-hr)</option>
+                </select>
+                <div class="slider-row"><span>Cluster Scale</span><strong id="valRoiUnits">512 GPUs</strong></div>
+                <input type="range" id="rngRoiUnits" min="64" max="4096" step="64" value="512" />
+                <div class="slider-row"><span>Active Hrs/Day</span><strong id="valRoiHrs">20 hrs</strong></div>
+                <input type="range" id="rngRoiHrs" min="8" max="24" step="2" value="20" />
+              </div>
+              <div class="roi-kpis" id="roiKpiGrid"></div>
+              <div class="roi-chart-box"><canvas id="chRoiScale"></canvas></div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-hdr" id="rwMapTitle">ARCHITECTURE TRANSLATION</div>
+              <div class="rw-explain" id="rwExplainBox"></div>
+              <div class="table-wrap" id="rwMappingTable"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= VIEW 6: OPENFLOW CLI & REPORTS ================= -->
+        <section class="view" id="view-cli">
+          <div class="cli-grid">
+            <div class="terminal-card">
+              <div class="term-hdr">
+                <div class="term-dots"><span class="d-r"></span><span class="d-y"></span><span class="d-g"></span></div>
+                <span>aether-sdn-controller@clos-fabric ~ OpenFlow 1.3 Interactive CLI</span>
+              </div>
+              <div class="term-output" id="termOutput"></div>
+              <form class="term-input-row" id="termForm">
+                <span class="term-prompt">sdn@aether:~$</span>
+                <input type="text" id="termInput" placeholder="Type 'help', 'show wcmp', 'show laplacian', 'cut TOR-0|SPN-0', 'degrade TOR-0|SPN-0', 'restore all'..." autocomplete="off" />
+              </form>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-hdr">EXPORTS, PHASE 4 BENCHMARKS &amp; FLOW SIM</div>
+              <div class="btn-grid-2" style="margin-bottom:10px;">
+                <button id="btnDlCsv" class="btn btn-primary">⬇ Telemetry CSV</button>
+                <button id="btnDlOpenFlow" class="btn btn-emerald">⬇ OpenFlow 1.3 JSON</button>
+                <button id="btnRunFlowSim" class="btn btn-amber">▶ Run Flow-Level Sim</button>
+                <button id="btnDlViva2" class="btn btn-ghost">⬇ Printable Viva HTML</button>
+              </div>
+              <div id="flowSimBox" class="table-wrap" style="margin-bottom:12px;"></div>
+              <div class="panel-hdr" style="margin-top:6px;">PHASE 4 VALIDATED 5-SEED RESEARCH ABLATION</div>
+              <div id="phase4Box" class="table-wrap"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/js/clos_canvas.js"></script>
+  <script src="/js/charts_and_math.js"></script>
+  <script src="/js/realworld_studio.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>

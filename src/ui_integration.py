@@ -142,25 +142,31 @@ def extract_observable_link_telemetry(state: dict, cable_key: str) -> dict:
     p95_ms = float(lf["res_prop"].get("p95_delay_ms", 0.0)) if lf else 0.0
 
     # Check if controller telemetry flagged suspected silent degradation (observable only)
-    tel_tracker = state.get("telemetry_tracker")
+    tel_tracker = state.get("link_telemetry") or state.get("telemetry_tracker")
     ewma_util = util
+    tel_flagged_silent = cable_key in state.get("suspected_degraded_links", set())
+
+    if tel_tracker is not None:
+        for idx_e, (eu, ev, _) in enumerate(state["G"].edges(data=True)):
+            if (eu == u_n and ev == v_n) or (eu == v_n and ev == u_n):
+                if hasattr(tel_tracker, "states") and tel_tracker.states[idx_e] == "suspected_silent_degradation":
+                    tel_flagged_silent = True
+                if hasattr(tel_tracker, "ewma_util"):
+                    ewma_util = float(tel_tracker.ewma_util[idx_e])
+                elif hasattr(tel_tracker, "measured_util") and np.isfinite(tel_tracker.measured_util[idx_e]):
+                    ewma_util = float(tel_tracker.measured_util[idx_e])
+                break
+
     health_class = "Physical Failure" if is_failed else ("Explicit Cap Reduction" if is_explicit_cap else "Healthy")
     confidence = "1.00 (Port Down)" if is_failed else ("1.00 (Configured)" if is_explicit_cap else "Normal")
 
     if not is_failed and not is_explicit_cap:
-        if cable_key in state.get("suspected_degraded_links", set()):
+        if tel_flagged_silent:
             health_class = "Suspected Silent Degradation"
             confidence = "Observable EWMA / Queue-Loss Anomaly"
         elif util >= 0.75:
             health_class = "Normal Congestion"
             confidence = f"High Utilisation ({util * 100:.1f}%)"
-
-    if tel_tracker is not None and hasattr(tel_tracker, "ewma_util"):
-        u_n, v_n = cable_key.split("|", 1)
-        for idx_e, (eu, ev, _) in enumerate(state["G"].edges(data=True)):
-            if (eu == u_n and ev == v_n) or (eu == v_n and ev == u_n):
-                ewma_util = float(tel_tracker.ewma_util[idx_e])
-                break
 
     return {
         "link": cable_key.replace("|", " <-> "),

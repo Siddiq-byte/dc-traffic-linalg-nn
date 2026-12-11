@@ -53,8 +53,8 @@ def _load_keras_cached(model_filename: str):
 
 
 def extract_topo_descriptors(G) -> tuple[list[dict], list[dict]]:
-    """Return node and unique bidirectional cable descriptors for the schematic."""
-    topo_nodes = [{"id": n, "role": d["role"]} for n, d in G.nodes(data=True)]
+    """Return node (with rack leaf mapping) and unique bidirectional cable descriptors."""
+    topo_nodes = [{"id": n, "role": d["role"], "leaf": d.get("leaf")} for n, d in G.nodes(data=True)]
     seen = set()
     topo_cables = []
     for u, v, d in G.edges(data=True):
@@ -159,13 +159,14 @@ def _compute_spine_costs_and_shares(
     return {"terms": terms, "shares": shares}
 
 
-@lru_cache(maxsize=4)
-def _load_alibaba_cached_tensors(link_cap_gbps: float) -> dict:
-    """Load Alibaba bundle and run a single batched .keras inference (cached)."""
-    G, hosts = build_dc_fabric(preset="Pod-8H")
+@lru_cache(maxsize=6)
+def _load_alibaba_cached_tensors(topology_preset: str, link_cap_gbps: float) -> dict:
+    """Load Alibaba bundle and run a single batched .keras inference mapped onto the selected Clos scale."""
+    G, hosts = build_dc_fabric(preset=topology_preset)
     for _, _, d in G.edges(data=True):
         d["capacity"] = float(link_cap_gbps)
     p_cache = precompute_shortest_paths(G, hosts)
+    n_hosts = len(hosts)
 
     ali_rep = json.loads((ARTIFACT_MODELS_DIR / "alibaba_report.json").read_text(encoding="utf-8"))
     npz = np.load(ARTIFACT_MODELS_DIR / "alibaba_bundle.npz", allow_pickle=False)
@@ -178,17 +179,19 @@ def _load_alibaba_cached_tensors(link_cap_gbps: float) -> dict:
         m = ali_bundle["meta_servers"] == s_id
         srv_means.append((float(np.mean(ali_bundle["y_test"][m][:, 0, :])), s_id))
     srv_means.sort(reverse=True)
-    top8 = [s for _, s in srv_means[:8]]
+    top_srvs = [s for _, s in srv_means[:n_hosts]]
+    while len(top_srvs) < n_hosts:
+        top_srvs.append(top_srvs[len(top_srvs) % max(len(srv_means), 1)])
 
-    min_len = min(int(np.sum(ali_bundle["meta_servers"] == s)) for s in top8)
+    min_len = min(int(np.sum(ali_bundle["meta_servers"] == s)) for s in set(top_srvs))
     n_steps = max(20, min_len)
-    real_rx = np.zeros((n_steps, 8), dtype=np.float32)
-    real_tx = np.zeros((n_steps, 8), dtype=np.float32)
-    pred_rx = np.zeros((n_steps, 8), dtype=np.float32)
-    pred_tx = np.zeros((n_steps, 8), dtype=np.float32)
+    real_rx = np.zeros((n_steps, n_hosts), dtype=np.float32)
+    real_tx = np.zeros((n_steps, n_hosts), dtype=np.float32)
+    pred_rx = np.zeros((n_steps, n_hosts), dtype=np.float32)
+    pred_tx = np.zeros((n_steps, n_hosts), dtype=np.float32)
 
     X_list = []
-    for h_i, s_id in enumerate(top8):
+    for h_i, s_id in enumerate(top_srvs):
         m = ali_bundle["meta_servers"] == s_id
         Xs = ((ali_bundle["X_test"][m][:n_steps] - ali_bundle["scaler_mean"]) / ali_bundle["scaler_std"]).astype(np.float32)
         ys = ali_bundle["y_test"][m][:n_steps, 0, :]
@@ -198,7 +201,7 @@ def _load_alibaba_cached_tensors(link_cap_gbps: float) -> dict:
 
     X_batch = np.concatenate(X_list, axis=0)
     ps_all = np.clip(np.expm1(np.clip(ali_model.predict(X_batch, verbose=0), -2.0, 10.0)), 0.0, None)[:, 0, :]
-    for h_i in range(8):
+    for h_i in range(n_hosts):
         ps_h = ps_all[h_i * n_steps : (h_i + 1) * n_steps]
         pred_tx[:, h_i] = ps_h[:, 0] * 8.589934592
         pred_rx[:, h_i] = ps_h[:, 1] * 8.589934592
@@ -206,14 +209,14 @@ def _load_alibaba_cached_tensors(link_cap_gbps: float) -> dict:
     peak_raw = max(float(np.max(real_tx + real_rx)), 1.0)
     fab_scale = (0.88 * link_cap_gbps) / peak_raw
 
-    T = np.zeros((n_steps, 8, 8), dtype=np.float32)
-    T_pred = np.zeros((n_steps, 8, 8), dtype=np.float32)
+    T = np.zeros((n_steps, n_hosts, n_hosts), dtype=np.float32)
+    T_pred = np.zeros((n_steps, n_hosts, n_hosts), dtype=np.float32)
     for t in range(n_steps):
-        for i in range(8):
-            w_dst = (real_rx[t] + 1e-3) / np.sum(real_rx[t] + 1e-3)
+        w_dst = (real_rx[t] + 1e-3) / np.sum(real_rx[t] + 1e-3)
+        w_pdst = (pred_rx[t] + 1e-3) / np.sum(pred_rx[t] + 1e-3)
+        for i in range(n_hosts):
             T[t, i, :] = (real_tx[t, i] * fab_scale) * w_dst
             T[t, i, i] = 0.0
-            w_pdst = (pred_rx[t] + 1e-3) / np.sum(pred_rx[t] + 1e-3)
             T_pred[t, i, :] = (pred_tx[t, i] * fab_scale) * w_pdst
             T_pred[t, i, i] = 0.0
 
@@ -250,15 +253,11 @@ def init_experiment_state(
     link_cap_gbps: float = 100.0,
     sim_mode: str = "od_matrix",
 ) -> dict:
-    """
-    Initialize a complete experiment state backed by real topology, real/synthetic
-    data, and real pretrained models (zero retraining on startup).
-    """
+    """Initialize a complete experiment state backed by real topology, data, and models."""
     is_alibaba = dataset_source.startswith("Alibaba")
-    eff_preset = "Pod-8H" if is_alibaba else topology_preset
+    eff_preset = topology_preset if topology_preset in FABRIC_PRESETS else "Pod-8H"
     G, hosts = build_dc_fabric(preset=eff_preset)
 
-    # Apply custom link capacity assumption if user adjusted it
     for _, _, d in G.edges(data=True):
         d["capacity"] = float(link_cap_gbps)
 
@@ -277,7 +276,7 @@ def init_experiment_state(
             "type": "DATASET_LOADED",
             "severity": "info",
             "message": (
-                "Loaded Alibaba Cluster Trace GPU v2026 (7-day hourly window, server-level RX/TX) mapped onto simulated Pod-8H fabric."
+                f"Loaded Alibaba Cluster Trace GPU v2026 (7-day hourly window, top {len(hosts)} servers) mapped onto {eff_preset} fabric."
                 if is_alibaba
                 else f"Generated synthetic {scenario} OD traffic tensor on {eff_preset} ({G.number_of_nodes()} nodes, {G.number_of_edges()} directed links, {link_cap_gbps:.0f} Gbps)."
             ),
@@ -285,7 +284,7 @@ def init_experiment_state(
     ]
 
     if is_alibaba:
-        cached = _load_alibaba_cached_tensors(float(link_cap_gbps))
+        cached = _load_alibaba_cached_tensors(eff_preset, float(link_cap_gbps))
         T = cached["T"]
         obs_series = cached["obs_series"]
         pred_timeline = cached["pred_timeline"]
@@ -375,7 +374,7 @@ def init_experiment_state(
             gru_eval = evaluate_predictions(y_te_gbps, gru_te, congestion_threshold=cong_thresh, pred_threshold=calibrate_congestion_threshold(y_tr_gbps, gru_tr, cong_thresh), med_threshold=0.55 * link_cap_gbps)
             mlp_eval = evaluate_predictions(y_te_gbps, mlp_te, congestion_threshold=cong_thresh, pred_threshold=calibrate_congestion_threshold(y_tr_gbps, mlp_tr, cong_thresh), med_threshold=0.55 * link_cap_gbps)
             model_info = {
-                "name": "PyTorch TrafficGRU (Cluster-32H)",
+                "name": f"PyTorch TrafficGRU ({eff_preset})",
                 "status": f"Trained on {eff_preset} ({gru_res['train_ms']:.0f} ms)",
                 "params": sum(p.numel() for p in gru_res["model"].parameters()),
                 "infer_ms": 0.0,
@@ -429,7 +428,7 @@ def init_experiment_state(
         "sim_mode": sim_mode if sim_mode in ("od_matrix", "flow_level") else "od_matrix",
         "flow_sim": FlowSimulator(G, hosts, alpha=alpha, beta=beta, gamma=gamma) if sim_mode == "flow_level" else None,
         "ai_active": True,
-        "status": "ready",  # ready | running | paused | completed
+        "status": "ready",
         "current_step": 0,
         "max_steps": len(T),
         "G": G,
@@ -452,6 +451,7 @@ def init_experiment_state(
         "ali_bundle": ali_bundle,
         "failed_links": set(degraded_keys),
         "silent_degraded_links": {},
+        "suspected_degraded_links": set(),
         "true_cap_scale": np.ones(n_edges, dtype=np.float64),
         "link_telemetry": LinkTelemetry(
             n_edges,
@@ -497,23 +497,26 @@ def init_experiment_state(
     }
 
 
-def _apply_disturbances_to_od(od_mat: np.ndarray, hosts: list[str], mods: dict) -> np.ndarray:
+def _apply_disturbances_to_od(od_mat: np.ndarray, hosts: list[str], mods: dict, G=None) -> np.ndarray:
     """Apply user-injected intensity, spike, incast, or hotspot onto OD matrix."""
     T_step = od_mat.copy() * float(mods.get("intensity", 1.0))
     if mods.get("spike_remaining", 0) > 0:
         T_step *= 1.55
     if mods.get("incast_tor"):
-        tor_idx = int(str(mods["incast_tor"]).split("-")[1])
-        # Hosts connected to that ToR receive heavy incast from all other hosts
-        h_per_tor = max(1, len(hosts) // 4)
-        dst_start = tor_idx * h_per_tor
-        dst_end = min(len(hosts), dst_start + h_per_tor)
-        for j in range(dst_start, dst_end):
-            T_step[:, j] += 9.5
+        target_tor = str(mods["incast_tor"])
+        if G is not None:
+            dst_idxs = [idx for idx, h in enumerate(hosts) if G.nodes[h].get("leaf") == target_tor]
+        else:
+            tor_idx = int(target_tor.split("-")[1])
+            h_per_tor = max(1, len(hosts) // 4)
+            dst_idxs = list(range(tor_idx * h_per_tor, min(len(hosts), (tor_idx + 1) * h_per_tor)))
+        inc_mag = 9.5 * (7.0 / max(len(hosts) - 1, 1))
+        for j in dst_idxs:
+            T_step[:, j] += inc_mag
             T_step[j, j] = 0.0
     if mods.get("hotspot_host") in hosts:
         hi = hosts.index(mods["hotspot_host"])
-        T_step[hi, :] += 8.0
+        T_step[hi, :] += 8.0 * (7.0 / max(len(hosts) - 1, 1))
         T_step[hi, hi] = 0.0
     cf = mods.get("custom_flow")
     if cf and cf.get("src") in hosts and cf.get("dst") in hosts and cf["src"] != cf["dst"]:
@@ -528,6 +531,7 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
     hosts = state["hosts"]
     edges = state["edges"]
     p_cache = state["p_cache"]
+    state.setdefault("suspected_degraded_links", set())
     _apply_failed_links_to_graph(G, state["failed_links"])
 
     for _ in range(num_steps):
@@ -546,7 +550,7 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
             break
 
         mods = state["traffic_modifiers"]
-        od_t = _apply_disturbances_to_od(state["T"][t], hosts, mods)
+        od_t = _apply_disturbances_to_od(state["T"][t], hosts, mods, G=G)
         if mods.get("spike_remaining", 0) > 0:
             mods["spike_remaining"] -= 1
 
@@ -565,7 +569,6 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
                 lagged_l[idx_e] = 0.0
                 pred_l[idx_e] = 0.0
 
-        # Flow-level mode branch (Phase 3)
         if state.get("sim_mode") == "flow_level" and state.get("flow_sim") is not None:
             fsim: FlowSimulator = state["flow_sim"]
             fsim.true_cap_scale = state["true_cap_scale"]
@@ -595,7 +598,6 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
         tel_obj: LinkTelemetry = state["link_telemetry"]
         tel_penalties = tel_obj.routing_penalties() if state.get("ai_active", True) else None
 
-        # Baseline (ECMP) vs Automatic Adaptive Proposed (Predictive + Spectral)
         res_base = route_od_with_strategy(
             G,
             hosts,
@@ -630,8 +632,12 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
             telemetry_penalties=tel_penalties,
             physical_cap_scale=state["true_cap_scale"],
         )
-        # Fast 2nd-pass convergence when faults or surges exist so healthy ToRs immediately offload hot spines
-        if state.get("ai_active", True) and (len(state["failed_links"]) > 0 or mods.get("spike_remaining", 0) > 0 or mods.get("incast_tor")):
+        if state.get("ai_active", True) and (
+            len(state["failed_links"]) > 0
+            or mods.get("spike_remaining", 0) > 0
+            or mods.get("incast_tor")
+            or len(state["suspected_degraded_links"]) > 0
+        ):
             loads_1 = res_prop["loads"].copy()
             for idx_e, (_, _, d_e) in enumerate(edges):
                 if not d_e.get("active", True):
@@ -655,7 +661,6 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
         state["q_prop"] = res_prop["next_queues"]
         state["last_prop_loads"] = res_prop["loads"].copy()
 
-        # Update observable LinkTelemetry (NO true_cap_scale passed)
         active_arr = np.array([bool(d.get("active", True)) for _, _, d in edges], dtype=bool)
         base_d_arr = np.array([float(d.get("base_delay", 0.08)) for _, _, d in edges], dtype=np.float64)
         prev_tel_states = list(tel_obj.states)
@@ -668,20 +673,28 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
             queueing_delay_ms=res_prop["link_queue_delays_ms"],
             packet_loss_rate=res_prop["link_loss_rates"],
         )
-        for idx_e, st_new in enumerate(new_tel_states):
-            if st_new == "suspected_silent_degradation" and prev_tel_states[idx_e] != "suspected_silent_degradation":
-                u_e, v_e, _ = edges[idx_e]
-                state["event_log"].append(
-                    {
-                        "sim_t": t,
-                        "wall_time": _ts_now(),
-                        "type": "SILENT_DEGRADATION_DETECTED",
-                        "severity": "warning",
-                        "message": f"Observable telemetry flagged suspected silent degradation on {u_e}→{v_e} (EWMA excess delay {tel_obj.ewma_excess_delay_ms[idx_e]:.2f} ms, nominal util {tel_obj.measured_util[idx_e]*100:.1f}%).",
-                    }
-                )
 
-        # Build explicit AI Prediction Texts & Dispatch Table for UI clarity
+        suspected_keys = set()
+        for idx_e, st_new in enumerate(new_tel_states):
+            u_e, v_e, d_e = edges[idx_e]
+            if st_new == "suspected_silent_degradation":
+                if d_e["tier"] == "host-leaf":
+                    k_e = f"{u_e if u_e.startswith('H-') else v_e}|{v_e if u_e.startswith('H-') else u_e}"
+                else:
+                    k_e = f"{u_e if u_e.startswith('TOR-') else v_e}|{v_e if u_e.startswith('TOR-') else u_e}"
+                suspected_keys.add(k_e)
+                if prev_tel_states[idx_e] != "suspected_silent_degradation":
+                    state["event_log"].append(
+                        {
+                            "sim_t": t,
+                            "wall_time": _ts_now(),
+                            "type": "SILENT_DEGRADATION_DETECTED",
+                            "severity": "warning",
+                            "message": f"Observable telemetry flagged suspected silent degradation on {u_e}→{v_e} (EWMA excess delay {tel_obj.ewma_excess_delay_ms[idx_e]:.2f} ms, nominal util {tel_obj.measured_util[idx_e]*100:.1f}%).",
+                        }
+                    )
+        state["suspected_degraded_links"] = suspected_keys
+
         pred_rows = []
         for idx_e, (u_e, v_e, d_e) in enumerate(edges):
             if d_e["tier"] != "leaf-spine":
@@ -691,6 +704,9 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
             u_hat_pct = y_hat / cap_e * 100.0
             if not d_e.get("active", True):
                 risk_t, act_t = "FAILED", "Bypassed (C=∞)"
+            elif new_tel_states[idx_e] == "suspected_silent_degradation":
+                risk_t = "GRAY FAILURE"
+                act_t = "EWMA Penalty Applied — Rerouting" if state.get("ai_active", True) else "AI Standby"
             elif u_hat_pct >= 85.0:
                 risk_t = "HIGH"
                 act_t = "Shift traffic away via WCMP" if state.get("ai_active", True) else "AI Standby (Not Applied)"
@@ -716,7 +732,7 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
         cong_states = classify_congestion_states(res_prop["loads"], caps)
         n_cong = sum(1 for s in cong_states if s in ("Medium", "High"))
         n_high = sum(1 for s in cong_states if s == "High")
-        sev_label = "Critical" if n_high > 0 or res_prop["drop_rate_pct"] > 1.0 else ("Congested" if n_cong >= 3 else ("Warning" if n_cong > 0 else "Normal"))
+        sev_label = "Critical" if n_high > 0 or res_prop["drop_rate_pct"] > 1.0 else ("Congested" if n_cong >= 3 or len(suspected_keys) > 0 else ("Warning" if n_cong > 0 else "Normal"))
 
         spn_meta = _compute_spine_costs_and_shares(
             G, edges, res_prop, pred_l, state["alpha"], state["beta"], state["gamma"]
@@ -726,7 +742,6 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
         active_peak_base = float(np.max(res_base["util_pct"][active_idxs])) if active_idxs else float(res_base["peak_util_pct"])
         active_peak_prop = float(np.max(res_prop["util_pct"][active_idxs])) if active_idxs else float(res_prop["peak_util_pct"])
 
-        # Record history for the 6 Essential Graphs
         h = state["history"]
         h["steps"].append(t)
         h["actual_rx"].append(float(state["rx_series"][t]) * float(mods.get("intensity", 1.0)))
@@ -749,7 +764,6 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
         h["fiedler_prop"].append(round(float(res_prop["fiedler_lambda2"]), 4))
         h["path_shares"].append(spn_meta["shares"])
 
-        # Build per-cable telemetry for both Baseline (ECMP) and Proposed (Adaptive)
         cable_util, cable_gbps = {}, {}
         cable_util_base, cable_gbps_base = {}, {}
         edge_to_idx = {(u, v): idx for idx, (u, v, _) in enumerate(edges)}
@@ -811,14 +825,14 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
             "cable_gbps_base": cable_gbps_base,
             "flow_trace": flow_trace,
             "pred_loads": pred_l,
-            "prediction_rows": pred_rows[:6],
+            "prediction_rows": pred_rows[:10],
+            "suspected_degraded_links": sorted(list(suspected_keys)),
         }
 
-        # Record real routing decision explanation when shares shift or congestion/fault occurs
         prev_sh = state["prev_spn_shares"]
         cur_sh = spn_meta["shares"]
         shift = max((abs(cur_sh[s] - prev_sh.get(s, cur_sh[s])) for s in cur_sh), default=0.0) if prev_sh else 99.0
-        if shift >= 5.0 or sev_label in ("Congested", "Critical") or len(state["failed_links"]) > 0 and state["latest_decision"] is None:
+        if shift >= 4.0 or sev_label in ("Congested", "Critical") or len(suspected_keys) > 0 or (len(state["failed_links"]) > 0 and state["latest_decision"] is None):
             best_spn = min(spn_meta["terms"], key=lambda s: spn_meta["terms"][s]["cost"])
             alt_spn = max(spn_meta["terms"], key=lambda s: spn_meta["terms"][s]["cost"])
             drop_delta = res_base["drop_rate_pct"] - res_prop["drop_rate_pct"]
@@ -826,10 +840,10 @@ def step_experiment(state: dict, num_steps: int = 1) -> None:
             decision = {
                 "step": t,
                 "original_route": f"Static ECMP / {alt_spn} (Cost C={spn_meta['terms'][alt_spn]['cost']:.3f})",
-                "alternative_route": f"WCMP Adaptive -> {best_spn} ({cur_sh[best_spn]:.1f}% share, Cost C={spn_meta['terms'][best_spn]['cost']:.3f})",
+                "alternative_route": f"WCMP Adaptive → {best_spn} ({cur_sh[best_spn]:.1f}% share, Cost C={spn_meta['terms'][best_spn]['cost']:.3f})",
                 "reason": (
                     f"Fiedler λ₂={res_prop['fiedler_lambda2']:.4f}; predicted peak load {float(np.max(pred_l)):.1f} Gbps; "
-                    f"{len(state['failed_links'])} failed link(s); severity={sev_label}."
+                    f"{len(state['failed_links'])} failed link(s); {len(suspected_keys)} gray failure(s); severity={sev_label}."
                 ),
                 "outcome": (
                     f"Peak Util {res_prop['peak_util_pct']:.1f}% vs {res_base['peak_util_pct']:.1f}% (Δ {util_delta:+.1f}%); "
@@ -863,7 +877,11 @@ def inject_link_failure(state: dict, cable_key: str) -> None:
     state["failed_links"].add(cable_key)
     _apply_failed_links_to_graph(state["G"], state["failed_links"])
     a, b = _cable_key_to_pair(cable_key)
-    affected = sum(1 for cands in state["p_cache"].values() for p in cands if any((p[k] == a and p[k + 1] == b) or (p[k] == b and p[k + 1] == a) for k in range(len(p) - 1)))
+    affected = sum(
+        1 for cands in state["p_cache"].values()
+        for p in cands
+        if any((p[k] == a and p[k + 1] == b) or (p[k] == b and p[k + 1] == a) for k in range(len(p) - 1))
+    )
     state["event_log"].append(
         {
             "sim_t": state["current_step"],
@@ -915,10 +933,7 @@ def inject_explicit_capacity_reduction(state: dict, cable_key: str, scale: float
 
 
 def inject_silent_degradation(state: dict, cable_key: str, true_cap_scale: float = 0.25) -> None:
-    """
-    Inject hidden physical capacity degradation (true_cap_scale < 1.0) while keeping
-    controller-visible nominal capacity unchanged.
-    """
+    """Inject hidden physical capacity degradation while keeping nominal capacity unchanged."""
     a, b = _cable_key_to_pair(cable_key)
     true_cap_scale = max(0.05, min(1.0, float(true_cap_scale)))
     for idx, (u, v, _) in enumerate(state["edges"]):
@@ -934,6 +949,7 @@ def restore_silent_degradation(state: dict, cable_key: str) -> None:
         if (u == a and v == b) or (u == b and v == a):
             state["true_cap_scale"][idx] = 1.0
     state["silent_degraded_links"].pop(cable_key, None)
+    state.get("suspected_degraded_links", set()).discard(cable_key)
 
 
 def compute_contextual_math(state: dict) -> dict:
