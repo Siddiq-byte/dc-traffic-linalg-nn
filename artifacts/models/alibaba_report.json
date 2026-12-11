@@ -1,0 +1,261 @@
+{
+  "meta": {
+    "dataset_name": "Alibaba Cluster Trace GPU v2026 (ASI Opensource)",
+    "release": "cluster-trace-gpu-v2026 (OSDI '26)",
+    "source_url": "https://github.com/alibaba/clusterdata/tree/master/cluster-trace-gpu-v2026",
+    "tables_used": [
+      "asi_opensource_network_hourly",
+      "asi_opensource_server_hourly"
+    ],
+    "time_resolution": "1 hour (hourly averages)",
+    "relative_window": "day=109..115, hour=00..23 (168 consecutive hours / 7 days)",
+    "od_pairs_available": false,
+    "measurement_type": "Directly measured node-level Rx/Tx bandwidth (rx_gibps_avg, tx_gibps_avg)"
+  },
+  "architecture": "TCN_GRU_MHA_Alibaba (Causal Dilated Conv1D + GRU + MultiHeadAttention + Dual RX/TX Heads)",
+  "model_path": "D:\\V\\dc-traffic-linalg-nn\\artifacts\\models\\alibaba_forecaster.keras",
+  "params": 67996,
+  "prep_sec": 33.76,
+  "train_sec": 45.83,
+  "infer_ms": 1406.25,
+  "epochs_ran": 18,
+  "history": {
+    "loss": [
+      0.074454,
+      0.00872,
+      0.005007,
+      0.004143,
+      0.003743,
+      0.003442,
+      0.003195,
+      0.00301,
+      0.002808,
+      0.002639,
+      0.002483,
+      0.002361,
+      0.002184,
+      0.002062,
+      0.00194,
+      0.001817,
+      0.001783,
+      0.001715
+    ],
+    "val_loss": [
+      0.020266,
+      0.007862,
+      0.006456,
+      0.00581,
+      0.005746,
+      0.005593,
+      0.005415,
+      0.005178,
+      0.005033,
+      0.004961,
+      0.004846,
+      0.004846,
+      0.004723,
+      0.004633,
+      0.004745,
+      0.004667,
+      0.004582,
+      0.004673
+    ],
+    "learning_rate": [
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.001,
+      0.001,
+      0.001
+    ]
+  },
+  "splits": {
+    "train": 9100,
+    "val": 1900,
+    "test": 3100,
+    "unseen_server_test": 1240
+  },
+  "test_metrics_gibps": {
+    "h1_rx": {
+      "mae": 0.06292,
+      "rmse": 0.15011,
+      "wape_pct": 51.41,
+      "mape_masked_pct": 63.47,
+      "r2": 0.6256
+    },
+    "h1_tx": {
+      "mae": 0.03964,
+      "rmse": 0.10179,
+      "wape_pct": 58.66,
+      "mape_masked_pct": 71.97,
+      "r2": 0.5508
+    },
+    "h3_rx": {
+      "mae": 0.0794,
+      "rmse": 0.17066,
+      "wape_pct": 65.62,
+      "mape_masked_pct": 80.47,
+      "r2": 0.4985
+    },
+    "h3_tx": {
+      "mae": 0.04395,
+      "rmse": 0.11422,
+      "wape_pct": 66.17,
+      "mape_masked_pct": 78.78,
+      "r2": 0.4084
+    },
+    "h6_rx": {
+      "mae": 0.07689,
+      "rmse": 0.173,
+      "wape_pct": 64.38,
+      "mape_masked_pct": 78.68,
+      "r2": 0.4661
+    },
+    "h6_tx": {
+      "mae": 0.04812,
+      "rmse": 0.12805,
+      "wape_pct": 73.3,
+      "mape_masked_pct": 80.83,
+      "r2": 0.2467
+    }
+  },
+  "unseen_server_metrics_gibps": {
+    "h1_rx": {
+      "mae": 0.07518,
+      "rmse": 0.15974,
+      "wape_pct": 51.84,
+      "mape_masked_pct": 69.72,
+      "r2": 0.6142
+    },
+    "h1_tx": {
+      "mae": 0.05107,
+      "rmse": 0.11918,
+      "wape_pct": 58.2,
+      "mape_masked_pct": 79.04,
+      "r2": 0.6006
+    },
+    "h3_rx": {
+      "mae": 0.1011,
+      "rmse": 0.19638,
+      "wape_pct": 69.73,
+      "mape_masked_pct": 103.13,
+      "r2": 0.4236
+    },
+    "h3_tx": {
+      "mae": 0.06332,
+      "rmse": 0.15351,
+      "wape_pct": 72.48,
+      "mape_masked_pct": 84.15,
+      "r2": 0.351
+    },
+    "h6_rx": {
+      "mae": 0.09336,
+      "rmse": 0.1888,
+      "wape_pct": 66.19,
+      "mape_masked_pct": 89.15,
+      "r2": 0.4458
+    },
+    "h6_tx": {
+      "mae": 0.06313,
+      "rmse": 0.15244,
+      "wape_pct": 76.14,
+      "mape_masked_pct": 91.29,
+      "r2": 0.3112
+    }
+  },
+  "simulated_congestion_thresholds_gibps": {
+    "medium": 0.15,
+    "high": 0.5
+  },
+  "classification_report": {
+    "Low": {
+      "precision": 0.9000726744186046,
+      "recall": 0.9943797671617824,
+      "f1-score": 0.9448788861338928,
+      "support": 2491.0
+    },
+    "Medium": {
+      "precision": 0.5964912280701754,
+      "recall": 0.38461538461538464,
+      "f1-score": 0.4676753782668501,
+      "support": 442.0
+    },
+    "High": {
+      "precision": 1.0,
+      "recall": 0.3772455089820359,
+      "f1-score": 0.5478260869565217,
+      "support": 167.0
+    },
+    "accuracy": 0.8741935483870967,
+    "macro avg": {
+      "precision": 0.8321879674962599,
+      "recall": 0.585413553586401,
+      "f1-score": 0.6534601171190882,
+      "support": 3100.0
+    },
+    "weighted avg": {
+      "precision": 0.8621710176721813,
+      "recall": 0.8741935483870967,
+      "f1-score": 0.8554492835726497,
+      "support": 3100.0
+    }
+  },
+  "confusion_matrix": [
+    [
+      2477,
+      14,
+      0
+    ],
+    [
+      272,
+      170,
+      0
+    ],
+    [
+      3,
+      101,
+      63
+    ]
+  ],
+  "feature_names": [
+    "log_rx",
+    "log_tx",
+    "log_total",
+    "rx_tx_ratio",
+    "delta_log_rx",
+    "delta_log_tx",
+    "roll3_mean_log_rx",
+    "roll3_std_log_rx",
+    "roll6_mean_log_rx",
+    "roll6_std_log_rx",
+    "roll3_mean_log_tx",
+    "roll3_std_log_tx",
+    "roll6_mean_log_tx",
+    "roll6_std_log_tx",
+    "hour_sin",
+    "hour_cos",
+    "day_norm",
+    "log_gpu_count",
+    "log_cpu_cores",
+    "log_asw_rx_mean",
+    "log_asw_tx_mean",
+    "svd_ctx_0",
+    "svd_ctx_1",
+    "svd_ctx_2",
+    "svd_ctx_3"
+  ],
+  "svd_top4_energy_pct": 93.96,
+  "svd_recon_rmse": 0.0698
+}

@@ -1,0 +1,10 @@
+experiment,precision,recall,fpr,detection_delay_steps,drop_rate_pct,mean_latency_ms,p95_latency_ms,throughput_gbps,peak_util_pct,routing_changes
+1. Healthy Normal,1.0,1.0,0.0,,0.0,0.14,0.165,1143.0,44.2,16
+2. Healthy Burst,1.0,1.0,0.0,,0.0,0.153,0.179,1273.5,49.2,8
+3. Explicit Cap Reduction (40%),1.0,1.0,0.0,,0.0,0.189,0.237,1371.6,76.8,21
+4a. Silent Degradation (0.25x),1.0,0.944,0.0,1,0.022,0.261,0.615,1371.3,58.5,15
+4b. Silent Degradation (0.15x),1.0,0.944,0.0,1,0.108,0.337,1.247,1369.3,64.0,15
+5. Physical Link Failure,1.0,1.0,0.0,,0.0,0.703,4.278,1141.9,62.5,4
+6. Silent Degradation + Recovery,0.8,0.889,0.012,1,0.058,0.231,0.642,1370.9,58.0,15
+7. Congestion Without Degradation,1.0,1.0,0.0,,0.0,0.284,0.455,2057.5,84.0,13
+8. Silent Degradation Low Nom Util,1.0,0.944,0.0,1,0.052,0.281,1.077,1028.0,47.9,12

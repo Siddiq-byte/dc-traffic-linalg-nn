@@ -1,0 +1,13 @@
+{
+  "seeds": [
+    42,
+    101,
+    202,
+    303,
+    404
+  ],
+  "dataset": "Alibaba Cluster Trace GPU v2026 (7-day hourly window, days 109-115)",
+  "topology": "Pod-8H (14 nodes, 32 directed 100 Gbps links)",
+  "saved_checkpoint": "artifacts/models/alibaba_forecaster.keras",
+  "no_future_leakage": true
+}

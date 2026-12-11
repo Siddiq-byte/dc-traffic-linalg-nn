@@ -1,0 +1,50 @@
+{
+  "connected_graph": {
+    "nodes": 14,
+    "symmetry_max_err": 0.0,
+    "row_sum_max_err": 0.0,
+    "min_eigenvalue": 5.021436597780146e-16,
+    "fiedler_lambda2": 0.438447
+  },
+  "disconnected_graph": {
+    "fiedler_lambda2": 0.0,
+    "zero_eigenvalues_count": 14
+  },
+  "svd_rank_sweep": [
+    {
+      "rank": 1,
+      "energy_pct": 91.06,
+      "recon_rmse_gbps": 1.096,
+      "mean_sparse_norm": 8.701,
+      "max_sparse_norm": 11.916
+    },
+    {
+      "rank": 2,
+      "energy_pct": 92.35,
+      "recon_rmse_gbps": 1.014,
+      "mean_sparse_norm": 8.047,
+      "max_sparse_norm": 10.76
+    },
+    {
+      "rank": 3,
+      "energy_pct": 92.88,
+      "recon_rmse_gbps": 0.9779,
+      "mean_sparse_norm": 7.764,
+      "max_sparse_norm": 10.058
+    },
+    {
+      "rank": 4,
+      "energy_pct": 93.38,
+      "recon_rmse_gbps": 0.9435,
+      "mean_sparse_norm": 7.499,
+      "max_sparse_norm": 9.233
+    },
+    {
+      "rank": 5,
+      "energy_pct": 93.81,
+      "recon_rmse_gbps": 0.9119,
+      "mean_sparse_norm": 7.257,
+      "max_sparse_norm": 9.036
+    }
+  ]
+}

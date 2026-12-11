@@ -1,0 +1,139 @@
+{
+  "dataset": "Alibaba Cluster Trace GPU v2026 (7-day hourly window, days 109-115, 3,100 test windows)",
+  "model": "TCN-GRU-MHA (artifacts/models/alibaba_forecaster.keras)",
+  "params": 67996,
+  "infer_ms_total_3100": 2222.92,
+  "infer_ms_per_sample": 0.7171,
+  "tcn_gru_mha": {
+    "h1_rx": {
+      "mae": 0.06292,
+      "rmse": 0.15011,
+      "wape_pct": 51.41,
+      "mape_masked_pct": 63.47,
+      "r2": 0.6256
+    },
+    "h1_tx": {
+      "mae": 0.03964,
+      "rmse": 0.10179,
+      "wape_pct": 58.66,
+      "mape_masked_pct": 71.97,
+      "r2": 0.5508
+    },
+    "h3_rx": {
+      "mae": 0.0794,
+      "rmse": 0.17066,
+      "wape_pct": 65.62,
+      "mape_masked_pct": 80.47,
+      "r2": 0.4985
+    },
+    "h3_tx": {
+      "mae": 0.04395,
+      "rmse": 0.11422,
+      "wape_pct": 66.17,
+      "mape_masked_pct": 78.78,
+      "r2": 0.4084
+    },
+    "h6_rx": {
+      "mae": 0.07689,
+      "rmse": 0.173,
+      "wape_pct": 64.38,
+      "mape_masked_pct": 78.68,
+      "r2": 0.4661
+    },
+    "h6_tx": {
+      "mae": 0.04812,
+      "rmse": 0.12805,
+      "wape_pct": 73.3,
+      "mape_masked_pct": 80.83,
+      "r2": 0.2467
+    }
+  },
+  "persistence_baseline": {
+    "h1_rx": {
+      "mae": 0.01873,
+      "rmse": 0.07633,
+      "wape_pct": 15.3,
+      "mape_masked_pct": 21.38,
+      "r2": 0.9032
+    },
+    "h1_tx": {
+      "mae": 0.01315,
+      "rmse": 0.06811,
+      "wape_pct": 19.45,
+      "mape_masked_pct": 20.41,
+      "r2": 0.7989
+    },
+    "h3_rx": {
+      "mae": 0.03681,
+      "rmse": 0.1333,
+      "wape_pct": 30.42,
+      "mape_masked_pct": 44.37,
+      "r2": 0.694
+    },
+    "h3_tx": {
+      "mae": 0.02383,
+      "rmse": 0.10596,
+      "wape_pct": 35.87,
+      "mape_masked_pct": 38.62,
+      "r2": 0.4908
+    },
+    "h6_rx": {
+      "mae": 0.05607,
+      "rmse": 0.19076,
+      "wape_pct": 46.95,
+      "mape_masked_pct": 68.46,
+      "r2": 0.3508
+    },
+    "h6_tx": {
+      "mae": 0.03487,
+      "rmse": 0.14595,
+      "wape_pct": 53.12,
+      "mape_masked_pct": 54.1,
+      "r2": 0.0214
+    }
+  },
+  "moving_avg_4h_baseline": {
+    "h1_rx": {
+      "mae": 0.02962,
+      "rmse": 0.1077,
+      "wape_pct": 24.21,
+      "mape_masked_pct": 33.78,
+      "r2": 0.8073
+    },
+    "h1_tx": {
+      "mae": 0.01921,
+      "rmse": 0.086,
+      "wape_pct": 28.42,
+      "mape_masked_pct": 29.67,
+      "r2": 0.6794
+    },
+    "h3_rx": {
+      "mae": 0.04393,
+      "rmse": 0.15619,
+      "wape_pct": 36.31,
+      "mape_masked_pct": 52.79,
+      "r2": 0.5799
+    },
+    "h3_tx": {
+      "mae": 0.02779,
+      "rmse": 0.12056,
+      "wape_pct": 41.84,
+      "mape_masked_pct": 42.5,
+      "r2": 0.3408
+    },
+    "h6_rx": {
+      "mae": 0.05961,
+      "rmse": 0.19513,
+      "wape_pct": 49.91,
+      "mape_masked_pct": 72.93,
+      "r2": 0.3208
+    },
+    "h6_tx": {
+      "mae": 0.03644,
+      "rmse": 0.14726,
+      "wape_pct": 55.5,
+      "mape_masked_pct": 53.99,
+      "r2": 0.0038
+    }
+  }
+}

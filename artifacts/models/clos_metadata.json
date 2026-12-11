@@ -1,0 +1,61 @@
+{
+  "model_path": "D:\\V\\dc-traffic-linalg-nn\\artifacts\\models\\clos_forecaster.keras",
+  "architecture": "TCN_GRU_MHA_Clos (Causal Dilated Conv1D + GRU + MultiHeadAttention)",
+  "global_scale_gbps": 216.17495727539062,
+  "lookback": 12,
+  "train_sec": 19.72,
+  "epochs_ran": 25,
+  "params": 62384,
+  "test_mae_gbps": 5.418,
+  "test_rmse_gbps": 10.729,
+  "classification_report": {
+    "Low": {
+      "precision": 0.962909354079971,
+      "recall": 0.931885834354754,
+      "f1-score": 0.9471436198611852,
+      "support": 5711.0
+    },
+    "Medium": {
+      "precision": 0.5094549499443827,
+      "recall": 0.6928895612708018,
+      "f1-score": 0.5871794871794872,
+      "support": 661.0
+    },
+    "High": {
+      "precision": 0.8241042345276873,
+      "recall": 0.7574850299401198,
+      "f1-score": 0.7893915756630265,
+      "support": 668.0
+    },
+    "accuracy": 0.8928977272727273,
+    "macro avg": {
+      "precision": 0.7654895128506803,
+      "recall": 0.7940868085218918,
+      "f1-score": 0.7745715609012329,
+      "support": 7040.0
+    },
+    "weighted avg": {
+      "precision": 0.9071628795068816,
+      "recall": 0.8928977272727273,
+      "f1-score": 0.898377333323263,
+      "support": 7040.0
+    }
+  },
+  "confusion_matrix": [
+    [
+      5322,
+      332,
+      57
+    ],
+    [
+      152,
+      458,
+      51
+    ],
+    [
+      53,
+      109,
+      506
+    ]
+  ]
+}

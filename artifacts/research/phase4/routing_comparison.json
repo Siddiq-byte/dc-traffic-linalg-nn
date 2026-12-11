@@ -1,0 +1,475 @@
+{
+  "od_matrix": [
+    {
+      "strategy": "Shortest-Path",
+      "throughput": {
+        "mean": 1195.1243,
+        "std": 5.0784,
+        "ci95": 4.4514
+      },
+      "drop_rate": {
+        "mean": 8.7704,
+        "std": 0.0755,
+        "ci95": 0.0662
+      },
+      "p95_delay": {
+        "mean": 6.5062,
+        "std": 0.0,
+        "ci95": 0.0
+      },
+      "peak_util": {
+        "mean": 311.6559,
+        "std": 1.2393,
+        "ci95": 1.0863
+      },
+      "runtime_ms": {
+        "mean": 42.915,
+        "std": 19.4866,
+        "ci95": 17.0807
+      }
+    },
+    {
+      "strategy": "ECMP (5-Tuple Hash)",
+      "throughput": {
+        "mean": 1281.9374,
+        "std": 5.6478,
+        "ci95": 4.9505
+      },
+      "drop_rate": {
+        "mean": 2.6872,
+        "std": 0.0788,
+        "ci95": 0.0691
+      },
+      "p95_delay": {
+        "mean": 6.0765,
+        "std": 0.0118,
+        "ci95": 0.0104
+      },
+      "peak_util": {
+        "mean": 296.1633,
+        "std": 3.2444,
+        "ci95": 2.8439
+      },
+      "runtime_ms": {
+        "mean": 34.7071,
+        "std": 1.1689,
+        "ci95": 1.0246
+      }
+    },
+    {
+      "strategy": "Load-Aware (HULA)",
+      "throughput": {
+        "mean": 1312.3001,
+        "std": 4.9492,
+        "ci95": 4.3381
+      },
+      "drop_rate": {
+        "mean": 0.5098,
+        "std": 0.046,
+        "ci95": 0.0404
+      },
+      "p95_delay": {
+        "mean": 5.3359,
+        "std": 0.1658,
+        "ci95": 0.1453
+      },
+      "peak_util": {
+        "mean": 178.5425,
+        "std": 5.9715,
+        "ci95": 5.2342
+      },
+      "runtime_ms": {
+        "mean": 70.7231,
+        "std": 4.6468,
+        "ci95": 4.0731
+      }
+    },
+    {
+      "strategy": "Spectral-Only (Ablation)",
+      "throughput": {
+        "mean": 1315.8926,
+        "std": 5.0695,
+        "ci95": 4.4436
+      },
+      "drop_rate": {
+        "mean": 0.2848,
+        "std": 0.0349,
+        "ci95": 0.0306
+      },
+      "p95_delay": {
+        "mean": 4.9314,
+        "std": 0.0914,
+        "ci95": 0.0801
+      },
+      "peak_util": {
+        "mean": 158.6682,
+        "std": 3.581,
+        "ci95": 3.1389
+      },
+      "runtime_ms": {
+        "mean": 89.9786,
+        "std": 10.9902,
+        "ci95": 9.6333
+      }
+    },
+    {
+      "strategy": "Predictive (Ablation)",
+      "throughput": {
+        "mean": 1311.4255,
+        "std": 4.7411,
+        "ci95": 4.1557
+      },
+      "drop_rate": {
+        "mean": 0.5656,
+        "std": 0.0571,
+        "ci95": 0.05
+      },
+      "p95_delay": {
+        "mean": 5.4443,
+        "std": 0.123,
+        "ci95": 0.1078
+      },
+      "peak_util": {
+        "mean": 188.6693,
+        "std": 8.3748,
+        "ci95": 7.3408
+      },
+      "runtime_ms": {
+        "mean": 68.6701,
+        "std": 2.1202,
+        "ci95": 1.8584
+      }
+    },
+    {
+      "strategy": "Predictive + Spectral (Proposed)",
+      "throughput": {
+        "mean": 1315.3176,
+        "std": 5.1048,
+        "ci95": 4.4745
+      },
+      "drop_rate": {
+        "mean": 0.3199,
+        "std": 0.0338,
+        "ci95": 0.0297
+      },
+      "p95_delay": {
+        "mean": 4.9432,
+        "std": 0.1025,
+        "ci95": 0.0899
+      },
+      "peak_util": {
+        "mean": 162.2333,
+        "std": 3.8655,
+        "ci95": 3.3882
+      },
+      "runtime_ms": {
+        "mean": 82.9141,
+        "std": 0.7345,
+        "ci95": 0.6439
+      }
+    }
+  ],
+  "flow_level": [
+    {
+      "strategy": "Shortest-Path",
+      "delivered_gbps": {
+        "mean": 468.33,
+        "std": 5.0545,
+        "ci95": 4.4305
+      },
+      "drop_rate": {
+        "mean": 28.9994,
+        "std": 0.6337,
+        "ci95": 0.5555
+      },
+      "mean_lat": {
+        "mean": 5.4326,
+        "std": 0.037,
+        "ci95": 0.0325
+      },
+      "p95_lat": {
+        "mean": 7.0358,
+        "std": 0.1427,
+        "ci95": 0.1251
+      },
+      "flow_jain": {
+        "mean": 0.8933,
+        "std": 0.0015,
+        "ci95": 0.0013
+      },
+      "spine_jain": {
+        "mean": 0.7365,
+        "std": 0.0002,
+        "ci95": 0.0001
+      },
+      "sla_pct": {
+        "mean": 28.178,
+        "std": 0.4615,
+        "ci95": 0.4045
+      },
+      "runtime_ms": {
+        "mean": 231.1327,
+        "std": 8.8277,
+        "ci95": 7.7378
+      }
+    },
+    {
+      "strategy": "ECMP (5-Tuple Hash)",
+      "delivered_gbps": {
+        "mean": 558.438,
+        "std": 5.422,
+        "ci95": 4.7526
+      },
+      "drop_rate": {
+        "mean": 17.4842,
+        "std": 0.8025,
+        "ci95": 0.7034
+      },
+      "mean_lat": {
+        "mean": 4.707,
+        "std": 0.0598,
+        "ci95": 0.0524
+      },
+      "p95_lat": {
+        "mean": 6.7996,
+        "std": 0.1377,
+        "ci95": 0.1207
+      },
+      "flow_jain": {
+        "mean": 0.9266,
+        "std": 0.002,
+        "ci95": 0.0017
+      },
+      "spine_jain": {
+        "mean": 0.8837,
+        "std": 0.0033,
+        "ci95": 0.0029
+      },
+      "sla_pct": {
+        "mean": 40.834,
+        "std": 0.9178,
+        "ci95": 0.8045
+      },
+      "runtime_ms": {
+        "mean": 221.9542,
+        "std": 5.1682,
+        "ci95": 4.5301
+      }
+    },
+    {
+      "strategy": "Load-Aware (HULA)",
+      "delivered_gbps": {
+        "mean": 580.184,
+        "std": 4.7691,
+        "ci95": 4.1803
+      },
+      "drop_rate": {
+        "mean": 14.671,
+        "std": 0.7361,
+        "ci95": 0.6452
+      },
+      "mean_lat": {
+        "mean": 4.0692,
+        "std": 0.0624,
+        "ci95": 0.0547
+      },
+      "p95_lat": {
+        "mean": 5.6582,
+        "std": 0.0264,
+        "ci95": 0.0231
+      },
+      "flow_jain": {
+        "mean": 0.9331,
+        "std": 0.0015,
+        "ci95": 0.0013
+      },
+      "spine_jain": {
+        "mean": 0.9401,
+        "std": 0.0026,
+        "ci95": 0.0023
+      },
+      "sla_pct": {
+        "mean": 47.494,
+        "std": 0.8381,
+        "ci95": 0.7346
+      },
+      "runtime_ms": {
+        "mean": 295.2654,
+        "std": 29.5709,
+        "ci95": 25.9201
+      }
+    },
+    {
+      "strategy": "Spectral-Only (Ablation)",
+      "delivered_gbps": {
+        "mean": 580.184,
+        "std": 4.7691,
+        "ci95": 4.1803
+      },
+      "drop_rate": {
+        "mean": 14.671,
+        "std": 0.7361,
+        "ci95": 0.6452
+      },
+      "mean_lat": {
+        "mean": 4.0692,
+        "std": 0.0624,
+        "ci95": 0.0547
+      },
+      "p95_lat": {
+        "mean": 5.6582,
+        "std": 0.0264,
+        "ci95": 0.0231
+      },
+      "flow_jain": {
+        "mean": 0.9331,
+        "std": 0.0015,
+        "ci95": 0.0013
+      },
+      "spine_jain": {
+        "mean": 0.9401,
+        "std": 0.0026,
+        "ci95": 0.0023
+      },
+      "sla_pct": {
+        "mean": 47.494,
+        "std": 0.8381,
+        "ci95": 0.7346
+      },
+      "runtime_ms": {
+        "mean": 379.1771,
+        "std": 159.3381,
+        "ci95": 139.666
+      }
+    },
+    {
+      "strategy": "Predictive (Ablation)",
+      "delivered_gbps": {
+        "mean": 571.058,
+        "std": 5.392,
+        "ci95": 4.7263
+      },
+      "drop_rate": {
+        "mean": 15.6972,
+        "std": 0.7988,
+        "ci95": 0.7002
+      },
+      "mean_lat": {
+        "mean": 4.1986,
+        "std": 0.0536,
+        "ci95": 0.047
+      },
+      "p95_lat": {
+        "mean": 6.1128,
+        "std": 0.1045,
+        "ci95": 0.0916
+      },
+      "flow_jain": {
+        "mean": 0.9327,
+        "std": 0.0014,
+        "ci95": 0.0013
+      },
+      "spine_jain": {
+        "mean": 0.9081,
+        "std": 0.0034,
+        "ci95": 0.003
+      },
+      "sla_pct": {
+        "mean": 46.496,
+        "std": 0.7864,
+        "ci95": 0.6893
+      },
+      "runtime_ms": {
+        "mean": 294.7024,
+        "std": 13.3756,
+        "ci95": 11.7242
+      }
+    },
+    {
+      "strategy": "Predictive + Spectral (Proposed)",
+      "delivered_gbps": {
+        "mean": 571.058,
+        "std": 5.392,
+        "ci95": 4.7263
+      },
+      "drop_rate": {
+        "mean": 15.6972,
+        "std": 0.7988,
+        "ci95": 0.7002
+      },
+      "mean_lat": {
+        "mean": 4.1986,
+        "std": 0.0536,
+        "ci95": 0.047
+      },
+      "p95_lat": {
+        "mean": 6.1128,
+        "std": 0.1045,
+        "ci95": 0.0916
+      },
+      "flow_jain": {
+        "mean": 0.9327,
+        "std": 0.0014,
+        "ci95": 0.0013
+      },
+      "spine_jain": {
+        "mean": 0.9081,
+        "std": 0.0034,
+        "ci95": 0.003
+      },
+      "sla_pct": {
+        "mean": 46.496,
+        "std": 0.7864,
+        "ci95": 0.6893
+      },
+      "runtime_ms": {
+        "mean": 288.574,
+        "std": 8.2705,
+        "ci95": 7.2494
+      }
+    },
+    {
+      "strategy": "Predictive + Spectral + Telemetry",
+      "delivered_gbps": {
+        "mean": 524.578,
+        "std": 4.6388,
+        "ci95": 4.066
+      },
+      "drop_rate": {
+        "mean": 22.1826,
+        "std": 0.6855,
+        "ci95": 0.6009
+      },
+      "mean_lat": {
+        "mean": 4.7152,
+        "std": 0.0373,
+        "ci95": 0.0327
+      },
+      "p95_lat": {
+        "mean": 7.3948,
+        "std": 0.0447,
+        "ci95": 0.0392
+      },
+      "flow_jain": {
+        "mean": 0.8878,
+        "std": 0.0015,
+        "ci95": 0.0013
+      },
+      "spine_jain": {
+        "mean": 0.8983,
+        "std": 0.0027,
+        "ci95": 0.0023
+      },
+      "sla_pct": {
+        "mean": 41.59,
+        "std": 0.5069,
+        "ci95": 0.4443
+      },
+      "runtime_ms": {
+        "mean": 287.1678,
+        "std": 6.2354,
+        "ci95": 5.4656
+      }
+    }
+  ]
+}
